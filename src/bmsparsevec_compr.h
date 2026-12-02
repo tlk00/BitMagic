@@ -547,7 +547,22 @@ public:
      */
     void clear(const bvector_type& bv_idx);
 
+    /*!
+        \brief Set assigned values in the inclusive logical range to zero.
+        \param left  - first logical position
+        \param right - last logical position
+        \return *this
 
+        Accepts endpoints in either order and clears their intersection with
+        the vector. Assigned positions remain assigned and NULLs remain NULL.
+        Vector size, ranks and synchronization state are preserved. This
+        operation works before and after sync().
+
+        Fully covered allocated blocks in the compressed value planes are
+        released during the call. Partially covered blocks may remain allocated.
+        @sa clear, set_null
+    */
+    rsc_sparse_vector<Val, SV>& clear_range(size_type left, size_type right);
 
     /** \brief test if specified element is NULL
         \param idx - element index
@@ -1343,6 +1358,34 @@ void rsc_sparse_vector<Val, SV>::clear(const bvector_type& bv_idx)
     rank_compr.compress(bv_sub_rsc, *bv_null, bv_sub);
 
     sv_.clear(bv_sub_rsc);
+}
+
+// -----------------------------------------------------------------------------
+
+template<class Val, class SV>
+rsc_sparse_vector<Val, SV>&
+rsc_sparse_vector<Val, SV>::clear_range(size_type left, size_type right)
+{
+    if (left > right)
+    {
+        bm::xor_swap(left, right);
+    }
+    if (left >= size_)
+    {
+        return *this;
+    }
+    if (right >= size_)
+    {
+        right = size_ - 1;
+    }
+
+    size_type dense_left, dense_right;
+    if (resolve_range(left, right, &dense_left, &dense_right))
+    {
+        // The NULL plane uses logical coordinates and supplies the ranks.
+        sv_.clear_range(dense_left, dense_right, false);
+    }
+    return *this;
 }
 
 //---------------------------------------------------------------------

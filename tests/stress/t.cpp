@@ -48900,6 +48900,52 @@ void TestCompressSparseVectorLoadStress(unsigned pass_part = 0,
 
 }
 
+/** Check immediate value-block reclamation and the cost of an empty range edge. */
+static
+void TestRSCSparseVectorClearRange()
+{
+    const unsigned block_size = bm::bits_in_block;
+    rsc_sparse_vector_u32 empty;
+    assert(&empty.clear_range(0, bm::id_max) == &empty);
+    assert(empty.size() == 0);
+
+    for (unsigned right : {block_size - 1, block_size})
+    {
+        // The middle dense block has assigned zeros and no value block.
+        rsc_sparse_vector_u32 csv;
+        for (unsigned i = 0; i <= 2 * block_size; ++i)
+        {
+            csv.push_back(i, unsigned(i == 7 || i == 8 || i == 11 ||
+                                      i == 2 * block_size));
+        } // for i
+        const bool synced = right == block_size;
+        if (synced)
+        {
+            csv.sync();
+        }
+        const bvect assigned(*csv.get_null_bvector());
+        rsc_sparse_vector_u32::statistics before, after;
+        csv.calc_stat(&before);
+        csv.clear_range(7, 8);
+        csv.calc_stat(&after);
+        assert(after.bit_blocks == before.bit_blocks);
+        assert(after.gap_blocks == before.gap_blocks);
+        assert(after.memory_used == before.memory_used);
+        assert(csv.at(7) == 0 && csv.at(8) == 0 && csv.at(11) == 1);
+
+        csv.clear_range(0, right);
+        csv.calc_stat(&after);
+        assert(after.bit_blocks + 1 == before.bit_blocks);
+        assert(after.gap_blocks == before.gap_blocks);
+        assert(after.memory_used < before.memory_used);
+        assert(csv.size() == 2 * block_size + 1);
+        assert(csv.in_sync() == synced);
+        assert(csv.get_null_bvector()->equal(assigned));
+        assert(csv.at(11) == 0 && csv.at(right) == 0);
+        assert(csv.at(2 * block_size) == 1);
+    } // for right
+}
+
 /** Run selected compressed sparse-vector basic workloads.
     @param test_mask Bitwise selection of csv_basic_* workloads.
 */
@@ -48908,6 +48954,7 @@ void TestCompressSparseVector(unsigned test_mask = csv_basic_all)
     cout << " ------------------------------ Test Compressed Sparse Vector " << endl;
     if (test_mask & csv_basic_misc)
     {
+        TestRSCSparseVectorClearRange();
 
     {
         rsc_sparse_vector_u32 csv1;

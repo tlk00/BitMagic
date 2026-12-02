@@ -7735,6 +7735,10 @@ bvector<Alloc>::combine_operation_with_block(block_idx_type    nb,
                                              bool              arg_gap,
                                              bm::operation     opcode)
 {
+    if (!blk && opcode == bm::BM_AND)
+    {
+        return; // An empty destination stays empty for every AND mask.
+    }
     gap_word_t tmp_buf[bm::gap_equiv_len * 3]; // temporary result            
     const bm::gap_word_t* res;
     unsigned res_len;

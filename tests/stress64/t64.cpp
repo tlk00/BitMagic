@@ -20484,6 +20484,57 @@ void TestCompressSparseVectorLoadStress(unsigned part = 0,
 
 }
 
+/** Check partial and whole dense blocks through sparse logical addresses above 2^32. */
+static
+void TestRSCSparseVectorClearRange()
+{
+    const bm::id64_t base = bm::id64_t(1) << 32;
+    const unsigned block_size = bm::bits_in_block;
+    rsc_sparse_vector_u32 owner;
+    rsc_sparse_vector_u32 csv;
+    for (unsigned i = 0; i <= 3 * block_size; ++i)
+    {
+        csv.push_back(base + 2 * i, 1);
+    } // for i
+
+    // NULL endpoints surround a single assigned position in a dense block.
+    rsc_sparse_vector_u32::statistics before, after;
+    csv.calc_stat(&before);
+    csv.clear_range(base + 5, base + 3);
+    csv.calc_stat(&after);
+    assert(after.bit_blocks == before.bit_blocks);
+    assert(after.gap_blocks == before.gap_blocks);
+    assert(after.memory_used == before.memory_used);
+    assert(!csv.in_sync());
+    assert(csv.at(base + 2) == 1 && csv.at(base + 4) == 0);
+    assert(csv.at(base + 6) == 1 && csv.is_null(base + 5));
+
+    owner = csv;
+    owner.sync();
+    csv.attach_null_bvector(owner);
+    const bvect assigned(*owner.get_null_bvector());
+    const bm::id64_t left = base + 2 * block_size;
+    const bm::id64_t tail = base + 6 * block_size;
+    csv.calc_stat(&before);
+    csv.clear_range(left - 1, tail - 1); // dense blocks 1 and 2
+    csv.calc_stat(&after);
+    assert(after.bit_blocks + 2 == before.bit_blocks);
+    assert(after.gap_blocks == before.gap_blocks);
+    assert(after.memory_used < before.memory_used);
+    assert(csv.at(left - 2) == 1 && csv.at(left) == 0);
+    assert(csv.at(tail - 2) == 0 && csv.at(tail) == 1);
+
+    csv.clear_range(base + 1, base + 1); // all NULL
+    csv.clear_range(tail + 1, bm::id_max); // outside the vector
+    assert(csv.at(base) == 1 && csv.at(tail) == 1);
+    csv.clear_range(bm::id_max, tail); // clipped to the last position
+    assert(csv.at(tail) == 0 && owner.at(tail) == 1);
+    assert(csv.size() == tail + 1 && csv.effective_size() == 3 * block_size + 1);
+    assert(csv.in_sync() && csv.get_RS() == owner.get_RS());
+    assert(csv.get_null_bvector() == owner.get_null_bvector());
+    assert(csv.get_null_bvector()->equal(assigned));
+}
+
 /** Run selected 64-bit RSC basic workloads.
     @param test_mask Bitwise selection of csv_basic_* workloads.
 */
@@ -20493,6 +20544,7 @@ void TestCompressSparseVector(unsigned test_mask = csv_basic_all)
     cout << " ------------------------------ Test Compressed Sparse Vector " << endl;
     if (test_mask & csv_basic_misc)
     {
+        TestRSCSparseVectorClearRange();
 
     {
         rsc_sparse_vector_u32 csv1;
