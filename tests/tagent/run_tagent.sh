@@ -2,7 +2,7 @@
 # TAgent launcher. Environment and CLI overrides survive self-restarts.
 STARTUP=${STARTUP:-build}        # build | changed
 POLL_MINUTES=${POLL_MINUTES:-5}
-RETRY_MINUTES=${RETRY_MINUTES:-60}
+RETRY_MINUTES=${RETRY_MINUTES:-60} # time limit for waiting for a fix to a known failed commit
 LOG_DIR=${LOG_DIR:-}            # empty = repo/TAgent-logs; WSL D: /mnt/d/TAgent-logs
 LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-7}
 BUILD_REPORT_SECONDS=${BUILD_REPORT_SECONDS:-60}

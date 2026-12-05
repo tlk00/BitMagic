@@ -47,14 +47,13 @@ initial targets are x86-64 Linux/WSL and Apple Silicon macOS, matching the curre
   sets. AVX512 is opt-in. Record expected outputs explicitly; stale binaries
   cannot stand in for a missing build. Isolate test files per worker.
 - On test failure, stop all remaining jobs, preserve logs, print the failing
-  build/command/status, signal distress, and wait for a newer commit. Fetch with
-  progressive delays (1, 2, 4, 8, then 10 minutes). Rebuild when one arrives.
-  Quit nonzero if no fix arrives within the configurable recovery window
-  (60 minutes by default). A successful fetch without new code does not reset
-  that deadline. A newer commit starts a new attempt.
-- Network failures use the same configurable recovery window and backoff. A
-  recovered connection resumes normal operation. Other operational failures
-  (storage, permissions, tools) print diagnostics and exit nonzero.
+  build, command and status, signal distress, and exit nonzero.
+- If a remote Git check or fetch fails, the Engineer makes one priority radio
+  call per outage when TTS is available. The log records the Git error and
+  asks the operator to restore connectivity. Active tests and remaining stages
+  continue with the current checkout. Retries use delays of 1, 2, 4, 8, and
+  then 10 minutes until the remote responds. Other operational failures
+  such as unavailable storage still exit nonzero.
 - Detect changes under `tests/tagent` during updates and automatically restart
   through the launcher, preserving arguments and persistent state. If restart
   cannot proceed, exit with operator instructions. Local editable launcher
@@ -97,10 +96,12 @@ other folders, and older `.tagent/` directories are never removed by cleanup.
 `STARTUP` at the top of the launcher defaults to `build`; `--startup changed`
 overrides it to reuse a previous successful result. `--force` still forces a
 cycle even with `--startup changed`. `--once` performs the selected startup
-policy and exits; with `changed` it can exit without testing. It still uses
-network recovery but exits immediately on test failure. `--check` validates
-local prerequisites without fetching, building or testing. A failed initial
-fetch retries within the configured window and exits if recovery fails. Failure exit codes: 1 operational/build, 2 invalid
+policy and exits; with `changed` it can exit without testing. `--check` validates
+local prerequisites without fetching, building or testing. If a fetch fails
+at startup or between cycles, TAgent waits for the remote and retries without
+exiting. `--retry-minutes` applies to waiting for a fix to a known failed
+commit. Preview the Engineer's outage call with `--sound-preview repo-offline`.
+Failure exit codes: 1 operational/build, 2 invalid
 arguments, 3 test/recovery exhausted, 130 interrupted. Automatic self-update
 restarts retain options. The running agent code is not hot-reloaded.
 

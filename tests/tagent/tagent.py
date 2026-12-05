@@ -281,13 +281,13 @@ def arguments():
                 '  ./run_tagent.sh --fast --suppress perf,stress --log-dir /mnt/d/TAgent-logs\n'
                 '  ./run_tagent.sh --log-dir /mnt/d/TAgent-logs --sound-volume 1.0 --force --log-retention-days 2 --poll-minutes 15 --fast\n\n'
                 'Preview events: ' + ', '.join(soundtrack.EVENTS + ('joker', 'joker-reply', 'interrupt', 'station-perf', 'station-stress', 'all', 'perf-progress',
-                'repo-restart', 'repo-new', 'repo-build', 'repo-unchanged', 'depot',
+                'repo-restart', 'repo-new', 'repo-build', 'repo-unchanged', 'repo-offline', 'depot',
                 'train-ambient', 'train-normal-ambient', 'stress64-train', 'train-stop', 'station-manchuria', 'varyag', 'station-visit', 'toronto', 'compilation-depot', 'cache-progress', 'foreman-build-reply', 'fireman', 'inv-progress', 'dispatch', 'depart-perf', 'depart-stress', 'build-clear',
                 'build-warning', 'build-final-ok', 'build-final-failed')) + '\n\n'
                 'Defaults reflect launcher settings or environment variables; command-line options override them.'))
     numeric_options = [
         ('poll-minutes', 5, 'minutes between remote checks'),
-        ('retry-minutes', 60, 'recovery window in minutes for network errors or waiting for a fix'),
+        ('retry-minutes', 60, 'maximum minutes to wait for a fix to a known failed commit'),
         ('reserve-cpus', 2, 'CPUs reserved when calculating the automatic worker budget'),
         ('jobs', 0, 'maximum parallel workers; 0 chooses available CPUs minus reserved CPUs'),
         ('perf-jobs', 0, 'maximum parallel groups for one perf variant; 0 uses the --jobs CPU budget'),
@@ -377,7 +377,7 @@ def arguments():
                         help='comma-separated eSpeak voices for build and remote reports (default: %(default)s)')
     parser.add_argument('--sound-demo', action='store_true',
                         help='Play a complete theme demonstration and exit without Git/builds')
-    parser.add_argument('--sound-preview', nargs='?', const='all', metavar='EVENT', choices=soundtrack.EVENTS + ('joker', 'joker-reply', 'interrupt', 'station-perf', 'station-stress', 'all', 'perf-progress', 'repo-restart', 'repo-new', 'repo-build', 'repo-unchanged', 'depot', 'train-ambient', 'train-normal-ambient', 'stress64-train', 'train-stop', 'station-manchuria', 'varyag', 'station-visit', 'toronto', 'compilation-depot', 'cache-progress', 'foreman-build-reply', 'fireman', 'inv-progress', 'dispatch', 'depart-perf', 'depart-stress', 'build-clear', 'build-warning', 'build-final-ok', 'build-final-failed'),
+    parser.add_argument('--sound-preview', nargs='?', const='all', metavar='EVENT', choices=soundtrack.EVENTS + ('joker', 'joker-reply', 'interrupt', 'station-perf', 'station-stress', 'all', 'perf-progress', 'repo-restart', 'repo-new', 'repo-build', 'repo-unchanged', 'repo-offline', 'depot', 'train-ambient', 'train-normal-ambient', 'stress64-train', 'train-stop', 'station-manchuria', 'varyag', 'station-visit', 'toronto', 'compilation-depot', 'cache-progress', 'foreman-build-reply', 'fireman', 'inv-progress', 'dispatch', 'depart-perf', 'depart-stress', 'build-clear', 'build-warning', 'build-final-ok', 'build-final-failed'),
                         help='play EVENT, or all events if omitted, without Git/build validation; examples: joker, perf-progress, repo-restart, depot, train-ambient')
     args = parser.parse_args()
     args.suppress = {part.strip() for group in args.suppress for part in group.split(',') if part.strip()}
@@ -705,8 +705,28 @@ class Agent:
         finally:
             self.cleanup_lock.release()
 
+    def remote_unavailable(self, operation, error):
+        """Log the failed remote operation and schedule an offline retry without stopping work."""
+        now = time.monotonic()
+        delay = self.poll_retry_delay
+        self.next_remote_poll = now + delay
+        self.poll_retry_delay = min(600, delay * 2)
+        self.say('{} | retry in {}s | {}'.format(operation, delay, error))
+        if self.poll_failure_since is None:
+            self.poll_failure_since = now
+            self.say('GIT OFFLINE | local testing can continue | operator: restore Git connectivity')
+            self.sound('repo-offline')
+
+    def remote_reachable(self):
+        """Clear the shared outage state after a verified remote check or fetch."""
+        if self.poll_failure_since is not None:
+            self.say('GIT ONLINE | update checks restored')
+        self.poll_failure_since = None
+        self.poll_retry_delay = 60
+        self.next_remote_poll = time.monotonic() + self.args.poll_minutes * 60
+
     def poll_remote(self):
-        """Check remote without changing checkout; enforce bounded network recovery."""
+        """Check remote at the scheduled time without changing the checkout or waiting for recovery."""
         if time.monotonic() < self.next_remote_poll or not self.poll_lock.acquire(False):
             return
         try:
@@ -725,9 +745,7 @@ class Agent:
                 if ref != 'refs/heads/' + self.args.branch or not re.fullmatch(r'[0-9a-fA-F]{40,64}', tip):
                     raise CommandFailure('Invalid remote branch response')
                 self.last_fetch = time.strftime('%H:%M:%S') + ' (remote check)'
-                self.poll_failure_since = None
-                self.poll_retry_delay = 60
-                self.next_remote_poll = time.monotonic() + self.args.poll_minutes * 60
+                self.remote_reachable()
                 if tip != self.commit:
                     self.pending_tip = tip
                     if self.stress_stop_file is not None and not self.args.restart_on_update:
@@ -741,27 +759,13 @@ class Agent:
                 if tip != self.commit:
                     self.sound('repo-new')
             except CommandFailure as error:
-                now = time.monotonic()
-                if self.poll_failure_since is None:
-                    self.poll_failure_since = now
-                    self.sound('fail')
-                self.say('Remote check failed: ' + str(error))
-                remaining = self.args.retry_minutes * 60 - (now - self.poll_failure_since)
-                if remaining <= 0:
-                    raise Failure('Recovery window exhausted during remote checks')
-                self.next_remote_poll = now + min(self.poll_retry_delay, remaining)
-                self.poll_retry_delay = min(600, self.poll_retry_delay * 2)
+                self.remote_unavailable('Remote check failed', error)
         finally:
             self.poll_lock.release()
 
     def update_waiting(self):
-        """Check due remote updates at a safe test boundary; return whether to rebuild."""
+        """Return whether a remote update was confirmed, allowing test boundaries to pass offline."""
         self.poll_remote()
-        # Do not declare success or start another build while the latest remote
-        # check is in recovery. Continue the same bounded backoff window.
-        while self.poll_failure_since is not None:
-            self.pause(max(0, self.next_remote_poll - time.monotonic()), 'RECOVERY')
-            self.poll_remote()
         if self.pending_tip:
             self.say('Current tests finished; fetching update and restarting cycle')
             return True
@@ -2079,6 +2083,13 @@ class Agent:
             elif event in ('repo-new', 'repo-build', 'repo-unchanged', 'repo-restart'):
                 duration = self.render_repo_report(path, event != 'repo-unchanged',
                                                    event == 'repo-build', event == 'repo-restart')
+            elif event == 'repo-offline':
+                message = ('Engineer to Dispatch. Priority call. We have lost contact with the Git remote. '
+                           'Any tests under way will continue. Operator, please restore the network connection. Over.')
+                duration = self.synthesize_announcement(path, message, lambda: 'en-us+m3', 40,
+                                                        background='train', engineer=True)
+                if duration is None:
+                    return False
             elif event in ('compilation-depot-start', 'compilation-depot-end', 'compilation-depot'):
                 message = (workers if isinstance(workers, str) else
                            'Dispatch to BitMagic. Welcome to Compilation Depot. The build crews are at work.')
@@ -2277,27 +2288,33 @@ class Agent:
                 raise Failure('Stopped')
 
     def fetch(self, failed_commit=None):
-        """Fetch with bounded recovery; optionally wait for a fix to failed_commit."""
+        """Fetch when the remote is available, optionally waiting for a fix to a known failed commit."""
         deadline = time.monotonic() + self.args.retry_minutes * 60
         delay = 60
+        if self.poll_failure_since is not None:
+            self.pause(max(0, self.next_remote_poll - time.monotonic()), 'GIT OFFLINE')
         while True:
             self.attempts += 1
             try:
                 self.git('fetch', '--no-tags', self.args.remote,
                          '+refs/heads/{}:refs/remotes/{}/{}'.format(
                              self.args.branch, self.args.remote, self.args.branch))
-                self.last_fetch = time.strftime('%H:%M:%S')
-                tip = self.git('rev-parse', self.args.remote + '/' + self.args.branch)
-                local = self.git('rev-parse', 'HEAD') if self.commit == 'unknown' else self.commit
-                changed = tip != local
-                self.say('FETCH OK | ' + ('new commit ' if changed else 'no new commits | ') + tip[:12])
-                if not changed:
-                    self.sound('repo-unchanged')
-                if tip != failed_commit:
-                    return tip
-                self.say('Waiting for a fix to ' + failed_commit[:12])
             except CommandFailure as error:
-                self.say('Fetch failed: ' + str(error))
+                self.remote_unavailable('Fetch failed', error)
+                self.pause(max(0, self.next_remote_poll - time.monotonic()), 'GIT OFFLINE')
+                continue
+            self.remote_reachable()
+            self.last_fetch = time.strftime('%H:%M:%S')
+            tip = self.git('rev-parse', self.args.remote + '/' + self.args.branch)
+            self.pending_tip = None
+            local = self.git('rev-parse', 'HEAD') if self.commit == 'unknown' else self.commit
+            changed = tip != local
+            self.say('FETCH OK | ' + ('new commit ' if changed else 'no new commits | ') + tip[:12])
+            if not changed:
+                self.sound('repo-unchanged')
+            if tip != failed_commit:
+                return tip
+            self.say('Waiting for a fix to ' + failed_commit[:12])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 context = ('; test failure details: ' + str(self.home / 'last-test-failure.txt')
@@ -3073,8 +3090,9 @@ class Agent:
                     return 'updated'
                 self.station_visit(stage, final=not requested_fast and stage == enabled_stages[-1])
             if requested_fast:
-                # Require a fresh remote check before investing in the longer run.
-                self.next_remote_poll = 0
+                # Check for an update before the longer run while honoring any offline backoff.
+                if self.poll_failure_since is None:
+                    self.next_remote_poll = 0
                 if self.update_waiting():
                     self.args.force = True
                     return 'updated'
@@ -3100,7 +3118,8 @@ class Agent:
                         self.args.force = True
                         return 'updated'
                     self.station_visit(stage, final=stage == enabled_stages[-1])
-                self.next_remote_poll = 0
+                if self.poll_failure_since is None:
+                    self.next_remote_poll = 0
                 if self.update_waiting():
                     self.args.force = True
                     return 'updated'
@@ -3135,7 +3154,8 @@ class Agent:
             with self.station_visit_lock:
                 self.next_intermediate_station = math.inf
             self.stress_stop_file = None
-            self.next_remote_poll = math.inf
+            if self.poll_failure_since is None:
+                self.next_remote_poll = math.inf
             self.next_train_at = math.inf
             self.stopping.clear()
 
@@ -3372,8 +3392,9 @@ class Agent:
             if self.args.once:
                 return 0
             self.memory_phase = 'waiting'
-            self.sound('idle')
-            self.pause(self.args.poll_minutes * 60, 'WAIT')
+            if self.poll_failure_since is None:
+                self.sound('idle')
+                self.pause(self.args.poll_minutes * 60, 'WAIT')
 
 
 def main():

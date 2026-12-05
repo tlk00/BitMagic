@@ -1700,11 +1700,36 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(delays, [60])
 
     def test_network_recovers(self):
-        """A transient fetch failure backs off and accepts a later tip."""
-        with patch.object(self.agent, 'git', side_effect=[ta.CommandFailure('offline'), '', 'new']), \
-             patch.object(self.agent, 'pause') as pause:
+        """An outage carries into fetch, which keeps waiting until connectivity returns."""
+        self.agent.args.retry_minutes = 1
+        clock = [100]
+        delays = []
+        def pause(seconds, label):
+            """Advance the retry clock without sleeping."""
+            self.assertEqual(label, 'GIT OFFLINE')
+            delays.append(seconds)
+            clock[0] += seconds
+        offline = ta.CommandFailure('Could not resolve host')
+        self.agent.next_remote_poll = 0
+        with patch.object(ta.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(self.agent, 'git', side_effect=[offline, offline, offline, '', 'new']), \
+             patch.object(self.agent, 'pause', side_effect=pause), \
+             patch.object(self.agent, 'sound') as sound:
+            self.agent.poll_remote()
             self.assertEqual(self.agent.fetch(), 'new')
-            self.assertEqual(pause.call_count, 1)
+        self.assertEqual(delays, [60, 120, 240])
+        self.assertIsNone(self.agent.poll_failure_since)
+        self.assertEqual(self.agent.poll_retry_delay, 60)
+        sound.assert_called_once_with('repo-offline')
+        self.assertIn('GIT ONLINE', (self.agent.home / 'agent.log').read_text())
+
+    def test_local_git_failure_after_fetch_remains_fatal(self):
+        """A failed local ref lookup is not retried as a network outage."""
+        with patch.object(self.agent, 'git', side_effect=['', ta.CommandFailure('bad local ref')]), \
+             patch.object(self.agent, 'pause') as pause:
+            with self.assertRaisesRegex(ta.CommandFailure, 'bad local ref'):
+                self.agent.fetch()
+        pause.assert_not_called()
 
     def test_successful_fetch_reports_remote_status(self):
         """A fetch reports whether the remote tip matches the checked-out commit."""
@@ -2014,26 +2039,73 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(self.agent.args.force)
 
     def test_remote_poll_and_recovery(self):
-        """A remote tip is remembered and transient failures retain their deadline."""
+        """Test boundaries keep moving through outages, then honor a verified update."""
         tip = 'a' * 40
         self.agent.commit = 'b' * 40
+        self.agent.args.retry_minutes = 1
         self.agent.next_remote_poll = 0
         self.agent.stress_stop_file = self.root / 'stop'
         now = [100.0]
         with patch.object(ta.time, 'monotonic', side_effect=lambda: now[0]), \
-             patch.object(self.agent, 'git', side_effect=[ta.CommandFailure('offline'),
-                 tip + '\trefs/heads/master']) as git:
+             patch.object(self.agent, 'git', side_effect=[ta.CommandFailure('offline')] * 3 + [
+                 tip + '\trefs/heads/master']), \
+             patch.object(self.agent, 'pause') as pause, patch.object(self.agent, 'sound') as sound:
             self.agent.poll_remote()
             self.assertEqual(self.agent.poll_failure_since, 100)
             now[0] = 159
-            self.agent.poll_remote()
-            self.assertEqual(git.call_count, 1)
+            self.assertFalse(self.agent.update_waiting())
+            self.assertEqual(self.agent.next_remote_poll, 160)
             now[0] = 160
-            self.agent.poll_remote()
+            self.assertFalse(self.agent.update_waiting())
+            self.assertEqual(self.agent.next_remote_poll, 280)
+            now[0] = 280
+            self.assertFalse(self.agent.update_waiting())
+            self.assertFalse(self.agent.stress_stop_file.exists())
+            self.assertEqual(self.agent.next_remote_poll, 520)
+            now[0] = 520
+            self.assertTrue(self.agent.update_waiting())
             self.assertIsNone(self.agent.poll_failure_since)
             self.assertEqual(self.agent.pending_tip, tip)
             self.assertTrue(self.agent.stress_stop_file.exists())
-            self.assertTrue(self.agent.update_waiting())
+        pause.assert_not_called()
+        self.assertEqual([call.args[0] for call in sound.call_args_list], ['repo-offline', 'repo-new'])
+
+    def test_running_stress_job_survives_remote_outage(self):
+        """DNS failure after the former deadline leaves a running stress job alone."""
+        self.agent.args.restart_on_update = True
+        self.agent.args.retry_minutes = 1
+        self.agent.next_remote_poll = 0
+        self.agent.poll_failure_since = time.monotonic() - 3601
+        log = self.root / 'runner.log'
+        with patch.object(self.agent, 'git', side_effect=ta.CommandFailure('Could not resolve host')) as git, \
+             patch.object(self.agent, 'sound') as sound:
+            self.agent.command(['bash', '-c', 'printf "%s\\n" "START  -ll"; sleep 11; '
+                                'printf "%s\\n" "PASS   -ll"'], log)
+        git.assert_called_once_with('ls-remote', '--exit-code', 'origin', 'refs/heads/master')
+        self.assertIn('PASS   -ll', log.read_text())
+        self.assertFalse(self.agent.stopping.is_set())
+        self.assertFalse((self.agent.home / 'last-test-failure.txt').exists())
+        self.assertNotIn('fail', [call.args[0] for call in sound.call_args_list])
+
+    def test_fast_cycle_finishes_both_legs_offline(self):
+        """The build boundary, normal upgrade and final check honor the outage backoff."""
+        poll = self.agent.poll_remote
+        self.fixture()
+        self.agent.poll_remote.side_effect = poll
+        self.agent.args.fast = True
+        with patch.object(self.agent, 'git', side_effect=ta.CommandFailure('Could not resolve host')) as git, \
+             patch.object(self.agent, 'pause') as pause, patch.object(self.agent, 'sound') as sound:
+            self.assertTrue(self.agent.cycle())
+        git.assert_called_once_with('ls-remote', '--exit-code', 'origin', 'refs/heads/master')
+        pause.assert_not_called()
+        events = [call.args[0] for call in sound.call_args_list]
+        self.assertEqual(events.count('repo-offline'), 1)
+        self.assertIn('upgrade-dispatch', events)
+        self.assertNotIn('fail', events)
+        self.assertGreater(self.agent.next_remote_poll, self.agent.poll_failure_since)
+        run = next(self.agent.home.glob('*abc123'))
+        self.assertTrue((run / 'stress_release/runner.log').exists())
+        self.assertTrue((run / 'normal/stress_release/runner.log').exists())
 
     def test_git_stderr_is_preserved_without_corrupting_remote_tip(self):
         """Warnings on stderr cannot hide a valid tip; failures retain diagnostics."""
