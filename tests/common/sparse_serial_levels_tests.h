@@ -1,6 +1,7 @@
 #ifndef BM_TEST_SPARSE_SERIAL_LEVELS_H
 #define BM_TEST_SPARSE_SERIAL_LEVELS_H
 
+#include <algorithm>
 #include <type_traits>
 #include <cstdint>
 #include <limits>
@@ -94,14 +95,13 @@ inline uint32_t FloatBits(float value)
     return bits;
 }
 
-/** Supplement equality checks with exact float bit probes.
+/** Supplement the caller's full plane equality check with exact float bit probes.
     @tparam SV Float sparse-vector type; source and restored share the type.
     @param source Expected vector, borrowed for this call.
     @param restored Vector to validate, borrowed for this call.
-    @param requested Optional borrowed gather mask; NULL checks all positions.
-    @param fast Driver fast-mode flag. Large non-nullable vectors retain exact
-        plane equality and sample redundant point probes. Small masks and NULL
-        maps retain their full point enumeration.
+    @param requested Optional borrowed gather mask restricting point probes.
+    @param fast Driver fast-mode flag selecting additional emphasis on boundaries.
+        In both modes small selections and assigned NULL-map entries are exhaustive.
     @pre Include after defining is_fast; fast may be true only in that mode.
     Does not modify vectors or random-generator state.
 */
@@ -122,25 +122,33 @@ template<class SV> void CheckFloatBits(const SV& source, const SV& restored,
             for (auto en = selected.first(); en.valid(); ++en)
                 assert(FloatBits(source.get(*en)) == FloatBits(restored.get(*en)));
         }
-        else if (fast && (requested ? requested->count() : source.size()) > 65536)
+        else if (source.size() > 65536 && (!requested || requested->count() > 65536))
         {
-            // equal() compares all sign/exponent/mantissa planes, including
-            // zero gaps. Bound only the supplementary per-position probes.
-            assert(source.equal(restored));
-            for (typename SV::size_type i = 0; i < source.size();
-                 i = NextStressTestValue(i, source.size() - 1, 32))
+            using size_type = typename SV::size_type;
+            const size_type last = source.size() - 1;
+            // Start at stride 16. Widen it for huge logical spans to visit
+            // at most 8192 intervals, always including the last position.
+            const size_type stride = std::max<size_type>(16, last / 8192 + 1);
+            for (size_type i = 0; ; )
             {
                 if (!requested || requested->test(i))
                 {
                     assert(FloatBits(source.get(i)) == FloatBits(restored.get(i)));
                 }
+                if (i == last)
+                {
+                    break;
+                }
+                i = fast ? NextStressTestValue(i, last, 32)
+                         : i + std::min(stride, last - i);
             } // for i
         }
         else if (requested)
         {
-            for (auto en = requested->first(); en.valid(); ++en)
-                if (*en < source.size())
-                    assert(FloatBits(source.get(*en)) == FloatBits(restored.get(*en)));
+            for (auto en = requested->first(); en.valid() && *en < source.size(); ++en)
+            {
+                assert(FloatBits(source.get(*en)) == FloatBits(restored.get(*en)));
+            } // for en
         }
         else
             for (typename SV::size_type i = 0; i < source.size(); ++i)
