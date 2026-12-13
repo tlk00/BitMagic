@@ -203,6 +203,7 @@ bool is_fast = false;
 #include "../common/stress_workload.h"
 
 #include "../common/sparse_serial_levels_tests.h"
+#include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
 #include "../common/file_readback.h"
 
@@ -28521,6 +28522,10 @@ int main(int argc, char *argv[])
 
         if (is_all || is_sv || is_sv_part[3])
         {
+         sorted_scanner_test::Run<bvect>();
+         sorted_scanner_test::CheckHighPosition<bvect>();
+         CheckAllocLeaks(false);
+
          TestSparseSort();
          CheckAllocLeaks(false);
 

@@ -1530,6 +1530,8 @@ unsigned sse2_gap_test(const unsigned short* BMRESTRICT buf, unsigned pos)
 #define VECT_AND_OR_DIGEST_2WAY(dst, src1, src2) \
     sse2_and_or_digest_2way((__m128i*) dst, (const __m128i*) (src1), (const __m128i*) (src2))
 
+#define VECT_BIT_WINDOW_AND_4WAY sse_bit_window_and_4way
+
 #define VECT_AND_DIGEST_5WAY(dst, src1, src2, src3, src4) \
     sse2_and_digest_5way((__m128i*) dst, (const __m128i*) (src1), (const __m128i*) (src2), (const __m128i*) (src3), (const __m128i*) (src4))
 

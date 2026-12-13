@@ -69,6 +69,7 @@ For more information please visit:  http://bitmagic.io
 #include "bmdef.h"
 #include "bmbmi2.h"
 #include "bmutil.h"
+#include "bmsse_util.h"
 
 namespace bm
 {
@@ -650,6 +651,51 @@ bool avx2_and_or_digest_2way(__m256i* BMRESTRICT dst,
     return all_z;
 }
 
+
+/**
+    @internal Refine a 128, 256 or 512-bit candidate window using four planes.
+    @param dst Candidate words, updated in place and disjoint from the planes.
+    @param p0,p1,p2,p3 Input plane windows, each containing Words words.
+    @param m0,m1,m2,m3 Per-plane XOR masks, all ones for a zero bit.
+    @return True if any candidate survives.
+    @ingroup AVX2
+*/
+template<unsigned Words>
+inline
+bool avx2_bit_window_and_4way(bm::word_t* BMRESTRICT dst,
+                              const bm::word_t* p0, const bm::word_t* p1,
+                              const bm::word_t* p2, const bm::word_t* p3,
+                              bm::word_t m0, bm::word_t m1,
+                              bm::word_t m2, bm::word_t m3) BMNOEXCEPT
+{
+    static_assert(Words == 4 || Words == 8 || Words == 16,
+                  "Unsupported AVX2 search window");
+    if constexpr (Words == 4)
+    {
+        // The final 128-bit window can end at the block boundary.
+        return bm::sse_bit_window_and_4way<4>(dst, p0, p1, p2, p3,
+                                               m0, m1, m2, m3);
+    }
+    const __m256i mask0 = _mm256_set1_epi32(int(m0));
+    const __m256i mask1 = _mm256_set1_epi32(int(m1));
+    const __m256i mask2 = _mm256_set1_epi32(int(m2));
+    const __m256i mask3 = _mm256_set1_epi32(int(m3));
+    __m256i any = _mm256_setzero_si256();
+    for (unsigned i = 0; i < Words; i += 8)
+    {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(p0 + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(p1 + i));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(p2 + i));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(p3 + i));
+        __m256i a = _mm256_and_si256(_mm256_xor_si256(v0, mask0), _mm256_xor_si256(v1, mask1));
+        __m256i b = _mm256_and_si256(_mm256_xor_si256(v2, mask2), _mm256_xor_si256(v3, mask3));
+        __m256i v = _mm256_loadu_si256((const __m256i*)(dst + i));
+        v = _mm256_and_si256(v, _mm256_and_si256(a, b));
+        _mm256_storeu_si256((__m256i*)(dst + i), v);
+        any = _mm256_or_si256(any, v);
+    } // for i
+    return !_mm256_testz_si256(any, any);
+}
 
 /*!
     @brief AND block digest stride
@@ -3465,6 +3511,8 @@ void avx2_bit_block_xor_2way(bm::word_t* target_block,
 
 #define VECT_AND_OR_DIGEST_2WAY(dst, src1, src2) \
     avx2_and_or_digest_2way((__m256i*) dst, (const __m256i*) (src1), (const __m256i*) (src2))
+
+#define VECT_BIT_WINDOW_AND_4WAY avx2_bit_window_and_4way
 
 #define VECT_AND_DIGEST_5WAY(dst, src1, src2, src3, src4) \
     avx2_and_digest_5way((__m256i*) dst, (const __m256i*) (src1), (const __m256i*) (src2), (const __m256i*) (src3), (const __m256i*) (src4))

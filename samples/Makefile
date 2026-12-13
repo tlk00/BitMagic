@@ -103,6 +103,7 @@ SAMPLES = \
     svsample08 \
     svsample09 \
     svsample10 \
+    svsample11 \
     rscsample01 \
     rscsample02 \
     rscsample03 \

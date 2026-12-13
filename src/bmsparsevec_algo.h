@@ -881,6 +881,303 @@ private:
 };
 
 
+/**
+    @internal Refine one aligned 128, 256 or 512-bit window for sorted integer equality.
+    Plane pointers retain BM's GAP tag and empty/full block representation.
+*/
+template<unsigned Words>
+class sv_search_window
+{
+public:
+    /// Return the first matching bit relative to the window, or its width.
+    /// planes supplies the low bits of key in plane order. offset is the
+    /// bit offset of the aligned window. bits counts the varying low planes.
+    unsigned find(const bm::word_t* const* planes, unsigned offset,
+                  bm::id64_t key, unsigned bits) BMNOEXCEPT;
+
+private:
+    /// Intersect candidates with the requested bit in block at bit offset.
+    /// Return false when the window becomes empty.
+    bool match(const bm::word_t* block, unsigned offset, unsigned bit) BMNOEXCEPT;
+
+    static constexpr unsigned width = Words * 32;
+    alignas(64) bm::word_t candidates_[Words]; ///< Surviving positions in row order.
+};
+
+// -----------------------------------------------------------------------------
+
+template<unsigned Words>
+bool sv_search_window<Words>::match(const bm::word_t* block,
+                                    unsigned offset, unsigned bit) BMNOEXCEPT
+{
+    if (!block || IS_FULL_BLOCK(block))
+    {
+        return bit == unsigned(block != nullptr);
+    }
+    bm::word_t any = 0;
+    if (BM_IS_GAP(block))
+    {
+        const bm::gap_word_t* gap = BMGAP_PTR(block);
+        unsigned value;
+        unsigned i = bm::gap_bfind(gap, offset, &value);
+        const unsigned end = offset + width;
+        if (gap[i] >= end - 1)
+        {
+            return value == bit;
+        }
+        // Discard only the mismatching runs inside this window.
+        unsigned pos = offset;
+        do
+        {
+            unsigned next = unsigned(gap[i++]) + 1;
+            if (next > end)
+            {
+                next = end;
+            }
+            if (value != bit)
+            {
+                bm::sub_bit_block(candidates_, pos - offset, next - pos);
+            }
+            pos = next;
+            value ^= 1;
+        } while (pos < end);
+        for (unsigned j = 0; j < Words; ++j)
+        {
+            any |= candidates_[j];
+        } // for j
+    }
+    else
+    {
+        block += offset >> bm::set_word_shift;
+        const bm::word_t invert = bit - 1u;
+        for (unsigned j = 0; j < Words; ++j)
+        {
+            candidates_[j] &= block[j] ^ invert;
+            any |= candidates_[j];
+        } // for j
+    }
+    return any != 0;
+}
+
+// -----------------------------------------------------------------------------
+
+template<unsigned Words>
+unsigned sv_search_window<Words>::find(const bm::word_t* const* planes,
+                                       unsigned offset, bm::id64_t key,
+                                       unsigned bits) BMNOEXCEPT
+{
+    BM_ASSERT(bits && bits <= 64);
+    BM_ASSERT(!(offset % width) && offset + width <= bm::gap_max_bits);
+    for (unsigned j = 0; j < Words; ++j)
+    {
+        candidates_[j] = ~0u;
+    } // for j
+
+    const unsigned word = offset >> bm::set_word_shift;
+    unsigned plane = 0;
+    for (; plane + 4 <= bits; plane += 4)
+    {
+        // Low integer planes often form consecutive plain blocks. Test them
+        // together so a miss can exit before traversing higher GAP planes.
+        const auto* p0 = planes[plane];
+        const auto* p1 = planes[plane + 1];
+        const auto* p2 = planes[plane + 2];
+        const auto* p3 = planes[plane + 3];
+        const unsigned b0 = unsigned(key >> plane) & 1u;
+        const unsigned b1 = unsigned(key >> (plane + 1)) & 1u;
+        const unsigned b2 = unsigned(key >> (plane + 2)) & 1u;
+        const unsigned b3 = unsigned(key >> (plane + 3)) & 1u;
+        if (IS_VALID_ADDR(p0) && IS_VALID_ADDR(p1) &&
+            IS_VALID_ADDR(p2) && IS_VALID_ADDR(p3) &&
+            !(BM_IS_GAP(p0) | BM_IS_GAP(p1) | BM_IS_GAP(p2) | BM_IS_GAP(p3)))
+        {
+            if (!bm::bit_window_and_4way<Words>(candidates_, p0 + word, p1 + word,
+                    p2 + word, p3 + word, b0 - 1u, b1 - 1u, b2 - 1u, b3 - 1u))
+            {
+                return width;
+            }
+        }
+        else if (!match(p0, offset, b0) || !match(p1, offset, b1) ||
+                 !match(p2, offset, b2) || !match(p3, offset, b3))
+        {
+            return width;
+        }
+    } // for plane
+    for (; plane < bits; ++plane)
+    {
+        if (!match(planes[plane], offset, unsigned(key >> plane) & 1u))
+        {
+            return width;
+        }
+    } // for plane
+    for (unsigned j = 0; j < Words; ++j)
+    {
+        if (candidates_[j])
+        {
+            return j * 32 + bm::bit_scan_forward32(candidates_[j]);
+        }
+    } // for j
+    return width;
+}
+
+// -----------------------------------------------------------------------------
+
+/**
+    @internal Two levels of inclusive maxima in native numeric order, one per
+    64K-row block and one per sample interval. The plane directory borrows
+    pointers from the bound vector, which must remain unchanged.
+*/
+template<class SVect>
+class sv_int_sample_index
+{
+    typedef typename SVect::value_type value_type;
+    typedef typename SVect::size_type size_type;
+    typedef typename SVect::allocator_type allocator_type;
+    static constexpr unsigned planes = sizeof(value_type) * 8;
+
+public:
+    /// Index non-empty sorted sv at step rows per sample. Step divides 64K.
+    void construct(const SVect& sv, unsigned step);
+
+    /// Forget the binding and all borrowed pointers, retaining index capacity.
+    void reset() BMNOEXCEPT;
+
+    /// Search the bound samples for value. On success set pos to its first row.
+    /// Step must match the interval used by construct().
+    template<unsigned Step>
+    bool find(value_type value, size_type& pos) const BMNOEXCEPT;
+
+private:
+    bm::heap_vector<value_type, allocator_type, true> block_maxima_; ///< Last value of each 64K-row block.
+    bm::heap_vector<value_type, allocator_type, true> maxima_; ///< Last value of each interval.
+    bm::heap_vector<const bm::word_t*, allocator_type, true> blocks_; ///< Blocks by row group and plane.
+    size_type size_ = 0; ///< Bound row count, zero when inactive.
+    value_type first_ = 0; ///< Inclusive lower bound for the first interval.
+};
+
+// -----------------------------------------------------------------------------
+
+template<class SVect>
+void sv_int_sample_index<SVect>::reset() BMNOEXCEPT
+{
+    size_ = 0;
+    block_maxima_.clear();
+    maxima_.clear();
+    blocks_.clear();
+}
+
+// -----------------------------------------------------------------------------
+
+template<class SVect>
+void sv_int_sample_index<SVect>::construct(const SVect& sv, unsigned step)
+{
+    BM_ASSERT(sv.size() && step && !(bm::gap_max_bits % step));
+    const size_type last = sv.size() - 1;
+    const size_type count = last / step + 1;
+    const size_type nb = (last >> bm::set_block_shift) + 1;
+    if (count > (std::numeric_limits<size_t>::max)() / sizeof(value_type) ||
+        nb > (std::numeric_limits<size_t>::max)() / (planes * sizeof(bm::word_t*)))
+    {
+        SVect::throw_bad_alloc();
+    }
+    auto* maxima = maxima_.resize_no_copy(size_t(count));
+    auto* block_maxima = block_maxima_.resize_no_copy(size_t(nb));
+    auto* blocks = blocks_.resize_no_copy(size_t(nb) * planes);
+    first_ = sv.get(0);
+    for (size_type s = 0; s < count; ++s)
+    {
+        maxima[s] = sv.get(s + 1 == count ? last : (s + 1) * step - 1);
+        BM_ASSERT((s ? maxima[s - 1] : first_) <= maxima[s]);
+    } // for s
+    const size_type factor = bm::gap_max_bits / step;
+    for (size_type b = 0; b < nb; ++b)
+    {
+        block_maxima[b] = maxima[b + 1 == nb ? count - 1 : (b + 1) * factor - 1];
+        unsigned i, j;
+        bm::get_block_coord(b, i, j);
+        for (unsigned p = 0; p < planes; ++p)
+        {
+            const auto* bv = sv.get_slice(p);
+            *blocks++ = bv ? bv->get_blocks_manager().get_block_ptr(i, j) : nullptr;
+        } // for p
+    } // for b
+    size_ = sv.size();
+}
+
+// -----------------------------------------------------------------------------
+
+template<class SVect>
+template<unsigned Step>
+bool sv_int_sample_index<SVect>::find(value_type value, size_type& pos) const BMNOEXCEPT
+{
+    if (!size_ || value < first_ || value > block_maxima_.back())
+    {
+        return false;
+    }
+    if (value == first_)
+    {
+        pos = 0;
+        return true;
+    }
+    // At both levels select the earliest range that can contain value.
+    const size_t block = bm::lower_bound_idx(block_maxima_.data(), block_maxima_.size(), value);
+    BM_ASSERT(block < block_maxima_.size());
+    constexpr size_t factor = bm::gap_max_bits / Step;
+    const size_t first_sample = block * factor;
+    const size_t remaining = maxima_.size() - first_sample;
+    const size_t count = remaining < factor ? remaining : factor;
+    const size_t local = bm::lower_bound_idx(maxima_.data() + first_sample, count, value);
+    BM_ASSERT(local < count);
+    const size_t s = first_sample + local;
+    // The previous maximum is strictly less than value, even for duplicates.
+    // ZigZag codes are monotone within either sign. Across zero use the
+    // largest endpoint magnitude to bound the significant planes.
+    const auto low = SVect::s2u(s ? maxima_[s - 1] : first_);
+    const auto high = SVect::s2u(maxima_[s]);
+    bm::id64_t varying = low ^ high;
+    if constexpr (SVect::is_signed())
+    {
+        if (varying & 1u)
+        {
+            varying = low | high;
+        }
+    }
+    const unsigned bits = bm::bit_scan_reverse(varying) + 1;
+    const auto key = SVect::s2u(value);
+    const size_type start = size_type(s) * Step;
+    const auto* blocks = blocks_.data() + block * planes;
+    constexpr unsigned width = Step < 512 ? Step : 512;
+    bm::sv_search_window<width / 32> window;
+    const unsigned offset = unsigned(start & bm::set_block_mask);
+    const unsigned valid = size_ - start < Step ? unsigned(size_ - start) : Step;
+    // For factors 128, 256 and 512 the interval fits in one window. For
+    // longer intervals search in row order to return the earliest duplicate.
+    for (unsigned i = 0; i < Step; i += width)
+    {
+        if constexpr (Step > width)
+        {
+            if (i >= valid)
+            {
+                break;
+            }
+        }
+        unsigned bit = window.find(blocks, offset + i, key, bits);
+        if (bit != width)
+        {
+            // Padding in the last physical window follows every valid row.
+            if (bit >= valid - i)
+            {
+                return false;
+            }
+            pos = start + i + bit;
+            return true;
+        }
+    } // for i
+    return false;
+}
+
+// -----------------------------------------------------------------------------
+
 template<typename SV, unsigned S_FACTOR>
 class sparse_vector_scanner;
 
@@ -920,11 +1217,10 @@ private:
     This is NOT a brute force, direct scan, scanner uses search space pruning and cache optimizations
     to run the search.
 
-    S_FACTOR - Sampling factor for search. Can be: [ 4, 8, 16, 32, 64 ]. Default: 16.
-      Lower sampling facor (4, 8) lowers memory footprint for the scanner class instance
-      Higher - improves search performance (at the expense for memory for sampled elements)
-      Sampling factor is used for binary search in bound string sparse vector, so memory consumption
-      depends on sampling and max string length.
+    S_FACTOR specifies samples per 65536 rows for bound sorted searches.
+    Powers of two from 4 through 64 are supported, default 16. Integer sparse
+    vectors also accept 128, 256 and 512. Higher factors trade more index
+    memory for smaller search intervals.
  
     @ingroup svalgo
     @ingroup setalgo
@@ -1073,6 +1369,14 @@ public:
         
         \param sv - input sparse vector to bind for searches
         \param sorted - source index is sorted, build index for binary search
+
+        For integer bfind_eq(), bind a nondecreasing vector without NULLs.
+        Binding indexes the last key of each 64K-row block and of each
+        sample interval. Lookup searches interval maxima only in the first
+        block whose maximum reaches the key.
+        The scanner borrows plane blocks. Keep sv alive and unchanged until
+        reset_binding() or rebind, including no optimize() or freeze() calls.
+        A sorted integer binding with unassigned entries raises a range error.
     */
     void bind(const SV& sv, bool sorted);
 
@@ -1138,6 +1442,15 @@ public:
         \return true if value found
     */
     bool bfind(const SV&  sv, const value_type  val, size_type&  pos);
+
+    /**
+        \brief Find the first equal element in a bound sorted integer vector.
+        \param value Native signed or unsigned integer to look up.
+        \param pos Receives the first matching row, unchanged on a miss.
+        \return True on an exact match. An empty or inactive index returns false.
+        \sa bind, reset_binding, bfind
+    */
+    bool bfind_eq(value_type value, size_type& pos) const BMNOEXCEPT;
 
     /**
         \brief find all elements  sparse vector element greater (>) than value
@@ -1884,7 +2197,11 @@ private:
     
     const SV*                          bound_sv_;
 
-    bm::sv_sample_index<SV>            range_idx_;      ///< range index
+    static constexpr bool integer_sv =
+        std::is_same<SV, bm::sparse_vector<value_type, bvector_type> >::value;
+    typedef typename std::conditional<integer_sv, bm::sv_int_sample_index<SV>,
+                                      bm::sv_sample_index<SV> >::type sample_index_type;
+    sample_index_type                 range_idx_;      ///< Bound search index.
 /*
     heap_matrix_type                   block_l0_cache_; ///< cache for elements[0] of each block
     heap_matrix_type                   block_l1_cache_; ///< cache for elements[x]
@@ -2263,14 +2580,26 @@ sparse_vector_scanner<SV, S_FACTOR>::sparse_vector_scanner()
 template<typename SV, unsigned S_FACTOR>
 void sparse_vector_scanner<SV, S_FACTOR>::bind(const SV&  sv, bool sorted)
 {
-    static_assert(S_FACTOR == 4 || S_FACTOR == 8 || S_FACTOR == 16
-                  || S_FACTOR == 32 || S_FACTOR == 64,
+    static_assert(S_FACTOR >= 4 && S_FACTOR <= (integer_sv ? 512 : 64) &&
+                  (S_FACTOR & (S_FACTOR - 1)) == 0,
     "BM: sparse_vector_scanner<> incorrect sampling factor template parameter");
 
     (void)sorted; // MSVC warning over if constexpr variable "not-referenced"
-    bound_sv_ = &sv;
-
-    if constexpr (SV::is_str()) // bindings for the string sparse vector
+    if constexpr (integer_sv)
+    {
+        reset_binding();
+        if (sorted && sv.size())
+        {
+            const auto* present = sv.get_null_bvector();
+            if (present && present->count() != sv.size())
+            {
+                SV::throw_range_error("BM: sorted integer search requires assigned values");
+                return;
+            }
+            range_idx_.construct(sv, sub_block_l1_size);
+        }
+    }
+    else if constexpr (SV::is_str()) // bindings for the string sparse vector
     {
         effective_str_max_ = sv.effective_vector_max();
         resize_buffers();
@@ -2287,6 +2616,7 @@ void sparse_vector_scanner<SV, S_FACTOR>::bind(const SV&  sv, bool sorted)
             vector_plane_masks_[i] = sv.get_slice_mask(i);
         } // for i
     }
+    bound_sv_ = &sv;
 }
 
 //----------------------------------------------------------------------------
@@ -2294,6 +2624,10 @@ void sparse_vector_scanner<SV, S_FACTOR>::bind(const SV&  sv, bool sorted)
 template<typename SV, unsigned S_FACTOR>
 void sparse_vector_scanner<SV, S_FACTOR>::reset_binding() BMNOEXCEPT
 {
+    if constexpr (integer_sv)
+    {
+        range_idx_.reset();
+    }
     bound_sv_ = 0;
     effective_str_max_ = 0;
 }
@@ -4024,6 +4358,16 @@ void sparse_vector_scanner<SV, S_FACTOR>::find_lt_float_internal(const SV& sv,
 
 
 //----------------------------------------------------------------------------
+
+template<typename SV, unsigned S_FACTOR>
+bool sparse_vector_scanner<SV, S_FACTOR>::bfind_eq(
+                                value_type value, size_type& pos) const BMNOEXCEPT
+{
+    static_assert(integer_sv, "BM: bfind_eq requires an integer sparse vector");
+    return range_idx_.template find<sub_block_l1_size>(value, pos);
+}
+
+// -----------------------------------------------------------------------------
 
 template<typename SV, unsigned S_FACTOR>
 bool sparse_vector_scanner<SV, S_FACTOR>::bfind(

@@ -215,6 +215,7 @@ bool is_fast = false;
 #include "../common/stress_workload.h"
 
 #include "../common/sparse_serial_levels_tests.h"
+#include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
 #include "../common/file_readback.h"
 
@@ -50958,12 +50959,47 @@ void CheckComparatorHeaps()
     bm::heap_make(static_cast<Record*>(nullptr), 0, priority);
 }
 
+/// Compare both array lower-bound overloads with std::lower_bound. Exercise
+/// duplicate runs and every short tail length on either side of the cutoff.
+static
+void TestLowerBoundIdx()
+{
+    /// Heterogeneous lookup compares only the record's key in descending order.
+    struct Record
+    {
+        int key; ///< Lookup key.
+    };
+    const auto descending = [](const Record& rec, int key) { return rec.key > key; };
+    assert(bm::lower_bound_idx(static_cast<const int*>(nullptr), 0, 1) == 0);
+    for (size_t n = 0; n <= 65; ++n)
+    {
+        std::vector<int> values(n);
+        std::vector<Record> records(n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            // Runs of three span binary splits and four-element scan groups.
+            values[i] = int(i / 3) * 2 - 20;
+            records[i].key = -values[i];
+        } // for i
+        for (int key = -25; key <= 25; ++key)
+        {
+            auto it = std::lower_bound(values.begin(), values.end(), key);
+            assert(bm::lower_bound_idx(values.data(), n, key) ==
+                   size_t(it - values.begin()));
+            auto rit = std::lower_bound(records.begin(), records.end(), key, descending);
+            assert(bm::lower_bound_idx(records.data(), n, key, descending) ==
+                   size_t(rit - records.begin()));
+        } // for key
+    } // for n
+}
+
 static
 void TestSortUtilities()
 {
     cout << " ------------------------------ TestSortUtilities()" << endl;
     bm::heap_sort(static_cast<unsigned*>(nullptr), 0);
     bm::quick_sort2(static_cast<unsigned*>(nullptr), 0, -1);
+    TestLowerBoundIdx();
     CheckSortUtilities<bm::gap_word_t>();
     CheckSortUtilities<unsigned>();
     CheckSortUtilities<bm::id64_t>();
@@ -57756,6 +57792,9 @@ return 0;
 
     if (is_sv_sort || is_sv)
     {
+        sorted_scanner_test::Run<bvect>();
+        CheckAllocLeaks(false);
+
         TestSparseSort();
          CheckAllocLeaks(false);
 

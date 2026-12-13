@@ -92,6 +92,7 @@ TARGETS_BLD =  \
               samples/svsample08 \
               samples/svsample09 \
               samples/svsample10 \
+              samples/svsample11 \
               samples/rscsample01 \
               samples/rscsample02 \
               samples/rscsample03 \

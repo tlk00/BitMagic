@@ -379,6 +379,44 @@ bool neon_and_digest_5way(bm::word_t* dst,
 }
 
 /**
+    @brief Refine a 128, 256 or 512-bit candidate window using four planes.
+    @param dst Candidate words, updated in place and disjoint from the planes.
+    @param p0,p1,p2,p3 Input plane windows, each containing Words words.
+    @param m0,m1,m2,m3 Per-plane XOR masks, all ones for a zero bit.
+    @return True if any candidate survives.
+    @ingroup NEON
+*/
+template<unsigned Words>
+inline
+bool neon_bit_window_and_4way(bm::word_t* BMRESTRICT dst,
+                              const bm::word_t* p0, const bm::word_t* p1,
+                              const bm::word_t* p2, const bm::word_t* p3,
+                              bm::word_t m0, bm::word_t m1,
+                              bm::word_t m2, bm::word_t m3) BMNOEXCEPT
+{
+    static_assert(Words == 4 || Words == 8 || Words == 16,
+                  "Unsupported NEON search window");
+    const uint32x4_t mask0 = vdupq_n_u32(m0);
+    const uint32x4_t mask1 = vdupq_n_u32(m1);
+    const uint32x4_t mask2 = vdupq_n_u32(m2);
+    const uint32x4_t mask3 = vdupq_n_u32(m3);
+    uint32x4_t any = vdupq_n_u32(0);
+    for (unsigned i = 0; i < Words; i += 4)
+    {
+        uint32x4_t v0 = vld1q_u32(p0 + i);
+        uint32x4_t v1 = vld1q_u32(p1 + i);
+        uint32x4_t v2 = vld1q_u32(p2 + i);
+        uint32x4_t v3 = vld1q_u32(p3 + i);
+        uint32x4_t a = vandq_u32(veorq_u32(v0, mask0), veorq_u32(v1, mask1));
+        uint32x4_t b = vandq_u32(veorq_u32(v2, mask2), veorq_u32(v3, mask3));
+        uint32x4_t v = vandq_u32(vld1q_u32(dst + i), vandq_u32(a, b));
+        vst1q_u32(dst + i, v);
+        any = vorrq_u32(any, v);
+    } // for i
+    return vmaxvq_u32(any) != 0;
+}
+
+/**
     @brief OR a full block into dst and test whether every result bit is set.
     @param dst Destination full block; updated with dst OR src1.
     @param src1 Input full block.
@@ -1386,6 +1424,7 @@ unsigned neon_bit_to_gap(bm::gap_word_t* dest, const bm::word_t* src,
 
 #define VECT_AND_DIGEST_5WAY(dst, src1, src2, src3, src4) \
     neon_and_digest_5way((dst), (src1), (src2), (src3), (src4))
+#define VECT_BIT_WINDOW_AND_4WAY neon_bit_window_and_4way
 
 #define VECT_OR_BLOCK(dst, src1) \
     neon_or_block((dst), (src1))

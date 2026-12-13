@@ -58,6 +58,7 @@ These samples show BitMagic bit-vectors and sparse vectors in small, focused pro
 | [`svsample08`](./svsample08) | `bm::sparse_vector<>` deserialization to extract specific elements and ranges; shows bookmarks for faster range deserialization |
 | [`svsample09`](./svsample09) | `bm::sparse_vector_find_first_mismatch()` |
 | [`svsample10`](./svsample10) | `bm::sparse_vector_scanner<>::find_gt()` searches: GT, GE, LT, LE and RANGE |
+| [`svsample11`](./svsample11) | Bind a scanner to a sorted integer `bm::sparse_vector<>`, find the first match with `bfind_eq()` and choose a sampling factor |
 
 ## Float Sparse Vectors
 

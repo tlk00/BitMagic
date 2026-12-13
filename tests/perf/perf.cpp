@@ -17,11 +17,18 @@ For more information please visit:  http://bitmagic.io
 */
 
 #include <bitset>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <tuple>
+#include <type_traits>
 #include <iostream>
 #include <fstream>
 #include <time.h>
 #include <stdio.h>
 #include <sstream>
+#include <string>
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
@@ -112,7 +119,7 @@ perf_run_options g_perf_options;
 static const char* const perf_groups[] = {
     "bit-core", "bit-scan", "bit-shift", "codec-encode", "codec-decode",
     "bit-enum", "bit-interval", "bit-logic", "sparse-transform",
-    "sparse-access", "sparse-access-signed", "sparse-scan",
+    "sparse-access", "sparse-access-signed", "sparse-scan", "sparse-bfind", "sparse-bfind-large",
     "sparse-scan-signed", "sparse-scan-string", "sparse-serial",
     "sparse-gather", "float-serial", "rsc", "string",
     "float-plain-scan", "float-plain-results", "float-rsc-scan",
@@ -5241,6 +5248,261 @@ void SparseVectorScannerSignedCmpTest()
 }
 
 
+/**
+    @internal Check unbound and bound searches before timing the same probe batches.
+    @param sv Frozen sorted vector, kept alive for all scanner bindings.
+    @param queries Hit keys followed by in-range miss keys in separate batches.
+    @param positions Expected lower-bound row for every key in queries.
+    @param group Perf record prefix identifying the fixture.
+    @param passes Number of timed passes used to select the median batch duration.
+    @tparam Factors Number of samples per 64K-row block for each bound scanner.
+*/
+template<class T, unsigned... Factors>
+static
+void MeasureSparseVectorBFind(const bm::sparse_vector<T, bvect>& sv,
+                              const std::vector<T> (&queries)[2],
+                              const std::vector<bvect::size_type> (&positions)[2],
+                              const char* group, unsigned passes)
+{
+    using SV = bm::sparse_vector<T, bvect>;
+    using size_type = typename SV::size_type;
+    using clock_type = std::chrono::steady_clock;
+    bm::id64_t checksum[2] = {};
+    for (size_type pos : positions[0])
+    {
+        checksum[0] += bm::id64_t(pos) + 1;
+    } // for pos
+    /// @internal Dispatch once per batch so each lookup can be inlined.
+    struct measurement
+    {
+        unsigned factor; ///< Zero denotes the unbound bfind baseline.
+        std::function<bm::id64_t(unsigned)> run; ///< Run one hit or miss batch.
+        std::vector<double> batch_ms[2]; ///< Hit and miss batch times in milliseconds.
+    };
+    bm::sparse_vector_scanner<SV> baseline;
+    std::tuple<bm::sparse_vector_scanner<SV, Factors>...> scanners;
+    std::vector<measurement> rows;
+    auto check_and_add = [&](unsigned factor, auto lookup)
+    {
+        for (unsigned kind = 0; kind < 2; ++kind)
+        {
+            for (size_t i = 0; i < queries[kind].size(); ++i)
+            {
+                size_type pos = bm::id_max;
+                bool found = lookup(queries[kind][i], pos);
+                // bfind reports an insertion point, bfind_eq preserves pos.
+                size_type expected = (kind && factor) ? bm::id_max : positions[kind][i];
+                if (found != (kind == 0) || pos != expected)
+                {
+                    cerr << "factor=" << factor << " key=" << queries[kind][i]
+                         << " found=" << found << " pos=" << pos
+                         << " expected=" << expected << endl;
+                    throw std::runtime_error("Sorted integer search mismatch");
+                }
+            } // for i
+        } // for kind
+        rows.push_back({factor, [lookup, &queries](unsigned kind)
+        {
+            bm::id64_t sum = 0;
+            for (T key : queries[kind])
+            {
+                size_type pos = 0;
+                if (lookup(key, pos))
+                {
+                    sum += pos + 1;
+                }
+            } // for key
+            return sum;
+        }, {}});
+    };
+    check_and_add(0, [&](T key, size_type& pos)
+    {
+        return baseline.bfind(sv, key, pos);
+    });
+    auto bind_and_check = [&](unsigned factor, auto& scanner)
+    {
+        scanner.bind(sv, true);
+        check_and_add(factor, [&scanner](T key, size_type& pos)
+        {
+            return scanner.bfind_eq(key, pos);
+        });
+    };
+    (bind_and_check(Factors, std::get<bm::sparse_vector_scanner<SV, Factors>>(scanners)), ...);
+    if (!g_perf_options.print_timings)
+    {
+        return;
+    }
+    const std::string type_name = (std::is_signed_v<T> ? "int" : "uint")
+                                + std::to_string(sizeof(T) * 8);
+    for (unsigned pass = 0; pass < passes; ++pass)
+    {
+        // Alternate traversal order to distribute warm-cache effects.
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            auto& row = rows[pass & 1 ? rows.size() - 1 - i : i];
+            for (unsigned j = 0; j < 2; ++j)
+            {
+                unsigned kind = j ^ (pass & 1);
+                auto start = clock_type::now();
+                bm::id64_t sum = row.run(kind);
+                auto elapsed = clock_type::now() - start;
+                if (sum != checksum[kind])
+                {
+                    throw std::runtime_error("Sorted integer search checksum mismatch");
+                }
+                double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+                row.batch_ms[kind].push_back(ms);
+            } // for j
+        } // for i
+    } // for pass
+    for (auto& row : rows)
+    {
+        std::string label = std::string(group) + " " + type_name;
+        label += row.factor ? " bfind_eq factor=" + std::to_string(row.factor)
+                            : " bfind";
+        for (unsigned kind = 0; kind < 2; ++kind)
+        {
+            auto& times = row.batch_ms[kind];
+            std::sort(times.begin(), times.end());
+            bm::chrono_taker<>::print_duration(cout, label + (kind ? " miss" : " hit"),
+                                               times[passes / 2]);
+        } // for kind
+    } // for row
+}
+
+/// Benchmark random sorted keys of type T at each sampling factor in Factors.
+template<class T, unsigned... Factors>
+static
+void SparseVectorBFindTest()
+{
+    using SV = bm::sparse_vector<T, bvect>;
+    using size_type = typename SV::size_type;
+    // Include a partial final window in both modes.
+    const unsigned count = (g_perf_options.fast ? 1u : 16u) * bm::gap_max_bits + 37u;
+    const unsigned probes = g_perf_options.fast ? 256u : 8192u;
+    std::mt19937_64 rng(12345);
+    // Translate the same random ranks into each type's numeric domain.
+    // This preserves duplicate positions and miss insertion points across
+    // signed and unsigned runs without out-of-range signed conversions.
+    auto random_key = [&rng]() -> T
+    {
+        using U = std::make_unsigned_t<T>;
+        const U rank = U(rng());
+        if constexpr (std::is_signed_v<T>)
+        {
+            constexpr U midpoint = U(1) << std::numeric_limits<T>::digits;
+            return rank < midpoint ? (std::numeric_limits<T>::min)() + T(rank)
+                                   : T(rank - midpoint);
+        }
+        else
+        {
+            return rank;
+        }
+    };
+    std::vector<T> keys(count);
+    for (T& key : keys)
+    {
+        key = random_key();
+    } // for key
+    std::sort(keys.begin(), keys.end());
+    // Include duplicate runs straddling sample and block boundaries.
+    for (unsigned i = 256; i < count; i += 256)
+    {
+        keys[i] = keys[i - 1];
+    } // for i
+    SV sv;
+    {
+        auto bi = sv.get_back_inserter();
+        for (T key : keys)
+        {
+            bi = key;
+        } // for key
+        bi.flush();
+    }
+    sv.optimize();
+    sv.freeze();
+
+    std::vector<T> queries[2];
+    std::vector<size_type> positions[2];
+    for (unsigned kind = 0; kind < 2; ++kind)
+    {
+        queries[kind].reserve(probes);
+        positions[kind].reserve(probes);
+        while (queries[kind].size() < probes)
+        {
+            T key = kind ? random_key() : keys[rng() % count];
+            if (!kind && queries[kind].empty())
+            {
+                key = keys[bm::gap_max_bits]; // Duplicate across two blocks.
+            }
+            if (kind && (key <= keys.front() || key >= keys.back()))
+            {
+                continue;
+            }
+            auto it = std::lower_bound(keys.begin(), keys.end(), key);
+            if (kind && *it == key)
+            {
+                continue;
+            }
+            size_type pos = size_type(it - keys.begin());
+            queries[kind].push_back(key);
+            positions[kind].push_back(pos);
+        } // while queries
+    } // for kind
+
+    MeasureSparseVectorBFind<T, Factors...>(sv, queries, positions, "sparse-bfind", PerfRepeats(5));
+}
+
+/// Benchmark a two-level directory over a billion logical rows. Populate planes
+/// by runs so the fixture needs no dense array of reference keys.
+static
+void SparseVectorBFindLargeTest()
+{
+    using T = std::uint64_t;
+    using SV = bm::sparse_vector<T, bvect>;
+    const unsigned count = (g_perf_options.fast ? (1u << 20) : (1u << 30)) + 37;
+    const unsigned probes = g_perf_options.fast ? 256u : 8192u;
+    constexpr unsigned shift = 11;
+    constexpr unsigned run = 256;
+    constexpr unsigned high_plane = 50;
+    // Row i belongs to group q = (i + shift) / run. Its key has a common
+    // high bit, followed by (q << 4) | (q & 15). Runs cross block boundaries.
+    SV sv;
+    sv.resize(count);
+    sv.get_create_slice(high_plane)->set_range(0, count - 1);
+    const unsigned last_group = (count - 1 + shift) / run;
+    for (unsigned p = 0; p < 5 + bm::bit_scan_reverse(last_group); ++p)
+    {
+        T span = T(run) << (p < 4 ? p : p - 4);
+        auto* plane = sv.get_create_slice(p);
+        for (T i = span - shift; i < count; i += 2 * span)
+        {
+            plane->set_range(unsigned(i), unsigned(std::min<T>(count, i + span) - 1));
+        } // for i
+        plane->optimize();
+    } // for p
+    sv.freeze();
+
+    std::mt19937_64 rng(12345);
+    std::vector<T> queries[2];
+    std::vector<bvect::size_type> positions[2];
+    for (unsigned i = 0; i < probes; ++i)
+    {
+        // Choose interior groups so both probes go through the sample index.
+        unsigned q = 1 + unsigned(rng() % (last_group - 1));
+        T hit = (T(1) << high_plane) | (T(q) << 4) | (q & 15u);
+        T miss = hit ^ 1u;
+        queries[0].push_back(hit);
+        queries[1].push_back(miss);
+        positions[0].push_back(q * run - shift);
+        positions[1].push_back((q + (miss > hit)) * run - shift);
+    } // for i
+    MeasureSparseVectorBFind<T, 128, 512>(sv, queries, positions, "sparse-bfind-large",
+                                          PerfRepeats(11));
+}
+
+// -----------------------------------------------------------------------------
+
 static
 void SparseVectorScannerTest()
 {
@@ -10275,6 +10537,23 @@ int main(int argc, char* argv[])
         {
             SparseVectorSignedAccessTest();
             cout << endl;
+        }
+
+        if (RunPerfGroup("sparse-bfind"))
+        {
+            auto run = [](auto value)
+            {
+                SparseVectorBFindTest<decltype(value), 4, 8, 16, 32, 64, 128, 256, 512>();
+            };
+            run(std::uint32_t{});
+            run(std::int32_t{});
+            run(std::uint64_t{});
+            run(std::int64_t{});
+        }
+
+        if (RunPerfGroup("sparse-bfind-large"))
+        {
+            SparseVectorBFindLargeTest();
         }
 
         if (RunPerfGroup("sparse-scan"))

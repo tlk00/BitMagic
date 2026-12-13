@@ -1848,7 +1848,201 @@ gap_find_first(const T* BMRESTRICT buf, unsigned* BMRESTRICT first) BMNOEXCEPT
     return 1;
 }
 
+// -----------------------------------------------------------------------------
+// Lower-bound searches on sorted arrays and GAP endpoints.
 
+/**
+    @brief Find the first element that does not precede a key.
+    @param data Array partitioned by less(element, key). May be null if count is zero.
+    @param count Number of elements in the half-open range [0, count).
+    @param key Lookup key, which may have a different type from the array elements.
+    @param less Ordering predicate invoked as less(element, key). Must not throw.
+    @return First qualifying index, or count if every element precedes key.
+    @internal
+*/
+template<class T, class Key, class Compare>
+inline
+size_t lower_bound_idx(const T* data, size_t count, const Key& key,
+                       Compare less) BMNOEXCEPT
+{
+    BM_ASSERT(data || !count);
+    size_t left = 0, right = count;
+    constexpr unsigned cutoff = 8;
+    while (right - left > cutoff)
+    {
+        size_t mid = left + (right - left) / 2;
+        if (less(data[mid], key))
+        {
+            left = mid + 1;
+        }
+        else
+        {
+            right = mid;
+        }
+    } // while right - left
+    // Unroll the short scalar search without reading past the end of the range.
+    while (right - left >= 4)
+    {
+        if (!less(data[left], key))
+        {
+            return left;
+        }
+        if (!less(data[left + 1], key))
+        {
+            return left + 1;
+        }
+        if (!less(data[left + 2], key))
+        {
+            return left + 2;
+        }
+        if (!less(data[left + 3], key))
+        {
+            return left + 3;
+        }
+        left += 4;
+    } // while right - left
+    while (left < right && less(data[left], key))
+    {
+        ++left;
+    } // while left
+    return left;
+}
+
+/**
+    @brief Find a lower bound using the natural ascending order.
+    @param data Sorted array. May be null if count is zero.
+    @param count Number of elements to search.
+    @param key Lookup key comparable to an element with a nonthrowing operator<.
+    @return First index whose element is not less than key, or count.
+    @internal
+*/
+template<class T, class Key>
+inline
+size_t lower_bound_idx(const T* data, size_t count, const Key& key) BMNOEXCEPT
+{
+    return bm::lower_bound_idx(data, count, key,
+                               [](const T& element, const Key& value)
+                               { return element < value; });
+}
+
+/**
+    Linear lower bound search in unsigned array
+    @internal
+*/
+inline
+unsigned lower_bound_linear_u32(const unsigned* arr,  unsigned target,
+                                unsigned        from, unsigned to) BMNOEXCEPT
+{
+    BM_ASSERT(arr);
+    BM_ASSERT(from <= to);
+
+#if defined(VECT_LOWER_BOUND_SCAN_U32)
+    return VECT_LOWER_BOUND_SCAN_U32(arr, target, from, to);
+#else
+    for (; from <= to; ++from)
+    {
+        if (arr[from] >= target)
+            break;
+    }
+    return from;
+#endif
+}
+
+/**
+    Linear lower bound search in unsigned LONG array
+    @internal
+*/
+inline
+unsigned lower_bound_linear_u64(const unsigned long long* arr,
+                                unsigned long long target,
+                                unsigned from, unsigned to) BMNOEXCEPT
+{
+    BM_ASSERT(arr);
+    BM_ASSERT(from <= to);
+
+    // TODO: implement vectorized scan on u64 ints
+    for (; from <= to; ++from)
+    {
+        if (arr[from] >= target)
+            break;
+    }
+    return from;
+}
+
+
+
+// --------------------------------------------------------------
+
+/**
+    Hybrid, binary-linear lower bound search in unsigned array
+    @internal
+*/
+inline
+unsigned lower_bound_u32(const unsigned* arr,  unsigned target,
+                         unsigned        from, unsigned to) BMNOEXCEPT
+{
+    BM_ASSERT(arr);
+    BM_ASSERT(from <= to);
+    const unsigned linear_cutoff = 32;
+
+    unsigned l = from; unsigned r = to;
+    unsigned dist = r - l;
+    if (dist < linear_cutoff)
+    {
+        return bm::lower_bound_linear_u32(arr, target, l, r);
+    }
+
+    while (l <= r)
+    {
+        unsigned mid = (r-l)/2+l;
+        if (arr[mid] < target)
+            l = mid+1;
+        else
+            r = mid-1;
+        dist = r - l;
+        if (dist < linear_cutoff)
+        {
+            return bm::lower_bound_linear_u32(arr, target, l, r);
+        }
+    }
+    return l;
+}
+
+/**
+    Hybrid, binary-linear lower bound search in unsigned LONG array
+    @internal
+*/
+inline
+unsigned lower_bound_u64(const unsigned long long* arr,
+                         unsigned long long target,
+                         unsigned from, unsigned to) BMNOEXCEPT
+{
+    BM_ASSERT(arr);
+    BM_ASSERT(from <= to);
+    const unsigned linear_cutoff = 32;
+
+    unsigned l = from; unsigned r = to;
+    unsigned dist = r - l;
+    if (dist < linear_cutoff)
+    {
+        return bm::lower_bound_linear_u64(arr, target, l, r);
+    }
+
+    while (l <= r)
+    {
+        unsigned mid = (r - l) / 2 + l;
+        if (arr[mid] < target)
+            l = mid + 1;
+        else
+            r = mid - 1;
+        dist = r - l;
+        if (dist < linear_cutoff)
+        {
+            return bm::lower_bound_linear_u64(arr, target, l, r);
+        }
+    }
+    return l;
+}
 
 /*
    \brief Binary search for the block where bit = pos located.
@@ -7719,6 +7913,40 @@ bm::id64_t bit_block_and(bm::word_t* BMRESTRICT dst,
 }
 
 
+/**
+    @internal Intersect a candidate window with four bit-plane windows.
+    Each source p0..p3 and the writable dst contain Words consecutive words.
+    Pass m0..m3 as zero to keep ones or all ones to keep zeros in each plane.
+    Return true if any candidate survives. No source may overlap dst.
+
+    @ingroup bitfunc
+*/
+template<unsigned Words>
+inline
+bool bit_window_and_4way(bm::word_t* BMRESTRICT dst,
+                         const bm::word_t* p0, const bm::word_t* p1,
+                         const bm::word_t* p2, const bm::word_t* p3,
+                         bm::word_t m0, bm::word_t m1,
+                         bm::word_t m2, bm::word_t m3) BMNOEXCEPT
+{
+#ifdef VECT_BIT_WINDOW_AND_4WAY
+    if constexpr (Words == 4 || Words == 8 || Words == 16)
+    {
+        return bm::VECT_BIT_WINDOW_AND_4WAY<Words>(dst, p0, p1, p2, p3,
+                                                   m0, m1, m2, m3);
+    }
+#endif
+    bm::word_t any = 0;
+    for (unsigned i = 0; i < Words; ++i)
+    {
+        bm::word_t a = (p0[i] ^ m0) & (p1[i] ^ m1);
+        bm::word_t b = (p2[i] ^ m2) & (p3[i] ^ m3);
+        dst[i] &= a & b;
+        any |= dst[i];
+    } // for i
+    return any != 0;
+}
+
 /*!
    \brief digest based bit-block AND 5-way
 
@@ -10929,125 +11157,6 @@ bool block_ptr_array_range(bm::word_t** arr,
 }
 
 // --------------------------------------------------------------
-
-/**
-    Linear lower bound search in unsigned array
-    @internal
-*/
-inline
-unsigned lower_bound_linear_u32(const unsigned* arr,  unsigned target,
-                                unsigned        from, unsigned to) BMNOEXCEPT
-{
-    BM_ASSERT(arr);
-    BM_ASSERT(from <= to);
-    
-#if defined(VECT_LOWER_BOUND_SCAN_U32)
-    return VECT_LOWER_BOUND_SCAN_U32(arr, target, from, to);
-#else
-    for (; from <= to; ++from)
-    {
-        if (arr[from] >= target)
-            break;
-    }
-    return from;
-#endif
-}
-
-/**
-    Linear lower bound search in unsigned LONG array
-    @internal
-*/
-inline
-unsigned lower_bound_linear_u64(const unsigned long long* arr,
-                                unsigned long long target,
-                                unsigned from, unsigned to) BMNOEXCEPT
-{
-    BM_ASSERT(arr);
-    BM_ASSERT(from <= to);
-
-    // TODO: implement vectorized scan on u64 ints
-    for (; from <= to; ++from)
-    {
-        if (arr[from] >= target)
-            break;
-    }
-    return from;
-}
-
-
-
-// --------------------------------------------------------------
-
-/**
-    Hybrid, binary-linear lower bound search in unsigned array
-    @internal
-*/
-inline
-unsigned lower_bound_u32(const unsigned* arr,  unsigned target,
-                         unsigned        from, unsigned to) BMNOEXCEPT
-{
-    BM_ASSERT(arr);
-    BM_ASSERT(from <= to);
-    const unsigned linear_cutoff = 32;
-    
-    unsigned l = from; unsigned r = to;
-    unsigned dist = r - l;
-    if (dist < linear_cutoff)
-    {
-        return bm::lower_bound_linear_u32(arr, target, l, r);
-    }
-
-    while (l <= r)
-    {
-        unsigned mid = (r-l)/2+l;
-        if (arr[mid] < target)
-            l = mid+1;
-        else
-            r = mid-1;
-        dist = r - l;
-        if (dist < linear_cutoff)
-        {
-            return bm::lower_bound_linear_u32(arr, target, l, r);
-        }
-    }
-    return l;
-}
-
-/**
-    Hybrid, binary-linear lower bound search in unsigned LONG array
-    @internal
-*/
-inline
-unsigned lower_bound_u64(const unsigned long long* arr,
-                         unsigned long long target,
-                         unsigned from, unsigned to) BMNOEXCEPT
-{
-    BM_ASSERT(arr);
-    BM_ASSERT(from <= to);
-    const unsigned linear_cutoff = 32;
-
-    unsigned l = from; unsigned r = to;
-    unsigned dist = r - l;
-    if (dist < linear_cutoff)
-    {
-        return bm::lower_bound_linear_u64(arr, target, l, r);
-    }
-
-    while (l <= r)
-    {
-        unsigned mid = (r - l) / 2 + l;
-        if (arr[mid] < target)
-            l = mid + 1;
-        else
-            r = mid - 1;
-        dist = r - l;
-        if (dist < linear_cutoff)
-        {
-            return bm::lower_bound_linear_u64(arr, target, l, r);
-        }
-    }
-    return l;
-}
 
 /**
     Scan search for pointer value in unordered array

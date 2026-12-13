@@ -68,6 +68,51 @@ public:
 
 
 
+/**
+    @internal Refine a 128, 256 or 512-bit candidate window using four planes.
+    @param dst Candidate words, updated in place and disjoint from the planes.
+    @param p0,p1,p2,p3 Input plane windows, each containing Words words.
+    @param m0,m1,m2,m3 Per-plane XOR masks, all ones for a zero bit.
+    @return True if any candidate survives.
+    @ingroup SSE2
+*/
+template<unsigned Words>
+inline
+bool sse_bit_window_and_4way(bm::word_t* BMRESTRICT dst,
+                             const bm::word_t* p0, const bm::word_t* p1,
+                             const bm::word_t* p2, const bm::word_t* p3,
+                             bm::word_t m0, bm::word_t m1,
+                             bm::word_t m2, bm::word_t m3) BMNOEXCEPT
+{
+    static_assert(Words == 4 || Words == 8 || Words == 16,
+                  "Unsupported SSE search window");
+    const __m128i mask0 = _mm_set1_epi32(int(m0));
+    const __m128i mask1 = _mm_set1_epi32(int(m1));
+    const __m128i mask2 = _mm_set1_epi32(int(m2));
+    const __m128i mask3 = _mm_set1_epi32(int(m3));
+    __m128i any = _mm_setzero_si128();
+    for (unsigned i = 0; i < Words; i += 4)
+    {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(p0 + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(p1 + i));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(p2 + i));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(p3 + i));
+        __m128i a = _mm_and_si128(_mm_xor_si128(v0, mask0), _mm_xor_si128(v1, mask1));
+        __m128i b = _mm_and_si128(_mm_xor_si128(v2, mask2), _mm_xor_si128(v3, mask3));
+        __m128i v = _mm_loadu_si128((const __m128i*)(dst + i));
+        v = _mm_and_si128(v, _mm_and_si128(a, b));
+        _mm_storeu_si128((__m128i*)(dst + i), v);
+        any = _mm_or_si128(any, v);
+    } // for i
+#if defined(BMSSE42OPT) || defined(BMAVX2OPT)
+    return !_mm_testz_si128(any, any);
+#else
+    // SSE2 has no PTEST. Compare whole lanes before collecting sign bits.
+    __m128i zero = _mm_cmpeq_epi32(any, _mm_setzero_si128());
+    return _mm_movemask_epi8(zero) != 0xFFFF;
+#endif
+}
+
 /*! 
     @brief XOR array elements to specified mask
     *dst = *src ^ mask
