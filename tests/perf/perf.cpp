@@ -3310,7 +3310,7 @@ void SparseVectorAccessTest()
     std::vector<unsigned> target_v;
     target_v.resize(idx.size());
     {
-        bm::chrono_taker<> tt(cout, "sparse_vectot<>::gather() UNSORTED ", PerfRepeats(REPEATS/5) );
+        bm::chrono_taker<> tt(cout, "sparse_vector<>::gather() UNSORTED", PerfRepeats(REPEATS/5) );
         for (unsigned i = 0; i < PerfRepeats(REPEATS/5); ++i)
         {
             sv1.gather(target_v.data(), idx.data(), unsigned(idx.size()), bm::BM_UNSORTED);
@@ -3398,7 +3398,7 @@ void SparseVectorAccessTest()
     target_v.resize(idx.size());
 
     {
-        bm::chrono_taker<> tt(cout, "sparse_vectot<>::gather() UNSORTED (RO) ", PerfRepeats(REPEATS/5) );
+        bm::chrono_taker<> tt(cout, "sparse_vector<>::gather() UNSORTED (RO)", PerfRepeats(REPEATS/5) );
         for (unsigned i = 0; i < PerfRepeats(REPEATS/5); ++i)
         {
             sv1.gather(target_v.data(), idx.data(), unsigned(idx.size()), bm::BM_UNSORTED);
@@ -3553,7 +3553,7 @@ void SparseVectorSignedAccessTest()
     std::vector<int> target_v;
     target_v.resize(idx.size());
     {
-        bm::chrono_taker<> tt(cout, "sparse_vectot<int>::gather() UNSORTED ", PerfRepeats(REPEATS/5) );
+        bm::chrono_taker<> tt(cout, "sparse_vector<int>::gather() UNSORTED", PerfRepeats(REPEATS/5) );
         for (unsigned i = 0; i < PerfRepeats(REPEATS/10); ++i)
         {
             sv1.gather(target_v.data(), idx.data(), unsigned(idx.size()), bm::BM_UNSORTED);

@@ -127,23 +127,13 @@ public:
         repeats_ += inc;
     }
 
+    /// Print elapsed time using the same precision for each unit.
+    /// @tparam DT Type of the elapsed time in milliseconds.
+    /// @param tout Destination stream whose precision is restored after output.
+    /// @param name Benchmark label.
+    /// @param ms Elapsed time in milliseconds.
     template<typename DT>
-    static void print_duration(TOut& tout, const std::string& name, DT ms)
-    {
-        if (ms > 1000)
-        {
-            double sec = ms / 1000;
-            if (sec > 60)
-            {
-                double min = sec / 60;
-                tout << name << "; " << std::setprecision(4) << min << " min" << std::endl;
-            }
-            else
-                tout << name << "; " << std::setprecision(4) << sec << " sec" << std::endl;
-        }
-        else
-            tout << name << "; " << ms << " ms" << std::endl;
-    }
+    static void print_duration(TOut& tout, const std::string& name, DT ms);
 
     
     static
@@ -225,6 +215,30 @@ protected:
     duration_map_type*                                 dmap_;
     bool                                               is_stopped_;
 };
+
+template<typename TOut>
+template<typename DT>
+inline
+void chrono_taker<TOut>::print_duration(TOut& tout, const std::string& name, DT ms)
+{
+    double duration = static_cast<double>(ms);
+    const char* unit = "ms";
+    if (duration > 1000)
+    {
+        duration /= 1000;
+        unit = "sec";
+        if (duration > 60)
+        {
+            duration /= 60;
+            unit = "min";
+        }
+    }
+    tout << name << "; ";
+    const auto precision = tout.precision(4);
+    tout << duration;
+    tout.precision(precision);
+    tout << ' ' << unit << std::endl;
+}
 
 
 } // namespace

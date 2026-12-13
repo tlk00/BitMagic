@@ -1,7 +1,7 @@
 #ifndef BMAVX2__H__INCLUDED__
 #define BMAVX2__H__INCLUDED__
 /*
-Copyright(c) 2002-2022 Anatoliy Kuznetsov(anatoliy_kuznetsov at yahoo.com)
+Copyright(c) 2002-2026 Anatoliy Kuznetsov(anatoliy_kuznetsov at yahoo.com)
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
