@@ -2495,6 +2495,24 @@ void set2set_11_transform<SV>::remap(const bvector_type&        bv_in,
 
     
 
+    auto flush = [&](size_type count)
+    {
+        sv_ptr_->gather(gb_->buffer_, gb_->gather_idx_, count, bm::BM_SORTED_UNIFORM);
+        if constexpr (std::is_same_v<value_type, size_type>)
+        {
+            bv_out.set(gb_->buffer_, count, bm::BM_SORTED);
+        }
+        else
+        {
+            // The gathered inputs are consumed. Reuse their address-width buffer.
+            for (size_type i = 0; i < count; ++i)
+            {
+                gb_->gather_idx_[i] = gb_->buffer_[i];
+            } // for i
+            bv_out.set(gb_->gather_idx_, count, bm::BM_UNKNOWN);
+        }
+    };
+
     size_type buf_cnt, nb_old, nb;
     buf_cnt = nb_old = 0;
     
@@ -2509,8 +2527,7 @@ void set2set_11_transform<SV>::remap(const bvector_type&        bv_in,
         {
             if (buf_cnt)
             {
-                sv_ptr_->gather(&gb_->buffer_[0], &gb_->gather_idx_[0], buf_cnt, BM_SORTED_UNIFORM);
-                bv_out.set(&gb_->buffer_[0], buf_cnt, BM_SORTED);
+                flush(buf_cnt);
                 buf_cnt = 0;
             }
             nb_old = nb;
@@ -2523,15 +2540,13 @@ void set2set_11_transform<SV>::remap(const bvector_type&        bv_in,
         
         if (buf_cnt == sv_g_size)
         {
-            sv_ptr_->gather(&gb_->buffer_[0], &gb_->gather_idx_[0], buf_cnt, BM_SORTED_UNIFORM);
-            bv_out.set(&gb_->buffer_[0], buf_cnt, bm::BM_SORTED);
+            flush(buf_cnt);
             buf_cnt = 0;
         }
     } // for en
     if (buf_cnt)
     {
-        sv_ptr_->gather(&gb_->buffer_[0], &gb_->gather_idx_[0], buf_cnt, BM_SORTED_UNIFORM);
-        bv_out.set(&gb_->buffer_[0], buf_cnt, bm::BM_SORTED);
+        flush(buf_cnt);
     }
 }
 
