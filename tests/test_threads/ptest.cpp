@@ -477,18 +477,39 @@ static void TestParallelSV_SerialGather(const char* label, bool distant, unsigne
     assert(parallel.size() == baseline.size());
     assert(!std::memcmp(parallel.buf(), baseline.buf(), parallel.size()));
     const auto original = bm::profile_sparse_vector<sparse_vector_u32>(baseline.buf(), baseline.size());
-    const auto planned = bm::profile_sparse_vector<sparse_vector_u32>(parallel.buf(), parallel.size());
+    size_t plane_bytes = 0;
+    bool saw_digest = false, saw_target = false;
+    bm::serialization_opcode_profile target;
+    const auto planned = bm::profile_sparse_vector<sparse_vector_u32>(parallel.buf(), parallel.size(),
+        [&](auto row, size_t offset, const bm::serialization_opcode_profile& part)
+        {
+            assert(!saw_digest && part.reconciles() && part.blobs == 1);
+            plane_bytes += part.bytes;
+            if (row)
+            {
+                assert(parallel.buf() + offset == parallel.get_plane(*row));
+                assert(part.bytes == parallel.get_plane_size(*row));
+                if (*row == 0)
+                {
+                    target = part;
+                    saw_target = true;
+                }
+            }
+            else
+            {
+                saw_digest = true;
+            }
+        });
+    assert(saw_target && saw_digest && plane_bytes + planned.container_bytes == parallel.size());
     assert(original.reconciles() && planned.reconciles());
     for (unsigned op = 0; op < 256; ++op)
     {
         assert(original.opcode[op].count == planned.opcode[op].count);
+        assert(original.opcode[op].bytes == planned.opcode[op].bytes);
     } // for op
 
     // Inspect plane zero specifically: each emitted gather must belong to a
     // target whose wave-to-reference choices were checked above.
-    bm::serialization_opcode_collector<bvect> collector;
-    bm::serialization_opcode_profile target;
-    collector.add_blob(parallel.get_plane(0), parallel.get_plane_size(0), target);
     const auto legacy = target.opcode[bm::set_block_xor_gather].count;
     const auto shared = target.opcode[bm::set_block_xor_parallel_gather].count;
     assert(target.reconciles() && legacy + shared == blocks);

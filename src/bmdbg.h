@@ -27,6 +27,7 @@ For more information please visit:  http://bitmagic.io
 #include <stdlib.h>
 #include <cassert>
 #include <memory>
+#include <optional>
 #include <time.h>
 
 #include <iostream>
@@ -522,6 +523,48 @@ void print_serialization_opcode_profile(Out& out,
 
 
 
+
+/** Print the whole-file opcode profile, optionally preceded by its plane and digest profiles.
+    @tparam SV Matching serialized sparse-vector type.
+    @param out Destination stream.
+    @param data Borrowed serialized bytes.
+    @param size Exact object length.
+    @param planes Enable per-plane reporting.
+    @note Fixed-width vectors identify the reserved NULL row. Dynamic matrices
+        retain their serialized row numbers. Percentages in an opcode table are
+        relative to that table's BLOB or whole-file total.
+*/
+template<class SV, class Out>
+void print_sparse_vector_opcode_profile(Out& out, const unsigned char* data,
+                                        size_t size, bool planes)
+{
+    if (!planes)
+    {
+        bm::print_serialization_opcode_profile(out, bm::profile_sparse_vector<SV>(data, size));
+        return;
+    }
+    const auto total = bm::profile_sparse_vector<SV>(data, size,
+        [&](std::optional<unsigned> row, size_t offset, const bm::serialization_opcode_profile& part)
+        {
+            if (row)
+            {
+                out << "Sparse-vector plane=" << *row;
+                if constexpr (!SV::is_dynamic_splices::value)
+                {
+                    out << " role=" << (*row == SV::sv_value_slices ? "NULL" : "value");
+                }
+            }
+            else
+            {
+                out << "Sparse-vector presence digest";
+            }
+            out << " offset=" << offset << " bytes=" << part.bytes
+                << " file_percent=" << (100.0 * double(part.bytes) / double(size)) << '\n';
+            bm::print_serialization_opcode_profile(out, part);
+        });
+    out << "Sparse-vector whole file\n";
+    bm::print_serialization_opcode_profile(out, total);
+}
 
 template<class TOut>
 void PrintGap(TOut& tout, const bm::gap_word_t* gap_buf)

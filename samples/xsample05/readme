@@ -100,8 +100,9 @@ not already exist. The matrix covers levels 6 through 10, with and without XOR,
 for both inputs. Each run checks a memory deserialization against its source.
 The CSV records serialized bytes and in-memory serialization/deserialization
 milliseconds; file I/O and validation are outside these timings. The first
-repetition of each combination also reports top-level bit-plane opcode counts
-and bytes, excluding the sparse-vector container and digest. Individual logs
+repetition of each combination reports whole-file opcode counts and bytes,
+including the plane-presence digest. The report accounts separately for
+container framing, offsets and any string remap data. Individual logs
 and one serialized output per combination are retained in the results directory.
 
 5. Experimental four-candidate reference-XOR selection

@@ -85,7 +85,7 @@ void show_help()
         << "-arithmetic / -no-arithmetic  -- override L7+ arithmetic selection, including 0runs" << std::endl
         << "-level N                     -- serialization compression level 0..10" << std::endl
         << "-arithmetic-mode MODE         -- nibble, byte or all; applies after preset" << std::endl
-        << "-profile-opcodes              -- report serialized plane opcodes" << std::endl
+        << "-profile-opcodes              -- report complete sparse-vector opcode profile" << std::endl
         << "-diag                        -- run diagnostics"                  << std::endl
         << "-bench                       -- run benchmarks"                   << std::endl
         << "-timing                      -- collect timings"                  << std::endl
@@ -615,26 +615,11 @@ void save_sparse_vector(const str_sparse_vect& str_sv)
     }
     if (profile_opcodes)
     {
-        bm::sparse_vector_deserializer<str_sparse_vect>::deserialization_index_type index;
-        bm::sparse_vector_deserializer<str_sparse_vect> reader;
-        reader.construct_deserialization_index(index, layout.data());
-        bm::serialization_opcode_collector<str_sparse_vect::bvector_type> collector;
-        bm::serialization_opcode_profile profile;
-        for (unsigned p = 0; p < index.rows(); ++p)
-        {
-            const auto* row = index.get_row(p);
-            if (!row || !row->serialized_size())
-                continue;
-            size_t offset = index.plane_offset(p);
-            size_t length = row->serialized_size();
-            if (!offset || offset > layout.size() || length > layout.size()-offset)
-                throw runtime_error("Invalid serialized plane bounds");
-            collector.add_blob(layout.data()+offset, length, profile);
-        } // for p
+        auto profile = bm::profile_sparse_vector<str_sparse_vect>(layout.data(), layout.size());
         if (!profile.reconciles())
             throw runtime_error("Opcode profile does not reconcile");
         bm::print_serialization_opcode_profile(cout, profile);
-        cout << "Opcode profile scope=bit_planes composite_bytes=" << layout.size() << endl;
+        cout << "Opcode profile scope=sparse_vector composite_bytes=" << layout.size() << endl;
     }
 }
 

@@ -1,5 +1,23 @@
 #ifndef BM_SERIAL_PROFILE_H_INCLUDED
 #define BM_SERIAL_PROFILE_H_INCLUDED
+/*
+Copyright(c) 2026 Anatoliy Kuznetsov(anatoliy_kuznetsov at yahoo.com)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+For more information please visit:  http://bitmagic.io
+*/
+
 
 /** \file bmserial_profile.h
     \brief Internal diagnostics for opcodes in completed serialization streams.
@@ -34,9 +52,12 @@
 */
 
 #include "bmfio.h"
+#include <cstddef>
 #include <cstdint>
 #include <istream>
 #include <limits>
+#include <optional>
+#include <type_traits>
 #include <stdexcept>
 #include <streambuf>
 
@@ -187,13 +208,17 @@ public:
     @tparam SV Matching integer, rank-compressed or string sparse-vector type.
     @param data Serialized input borrowed for this call.
     @param size Exact byte length of the complete object.
+    @param observe Receives (optional zero-based row, file offset, const profile&)
+        once per stored plane, then once for the presence digest with no row.
+        The profile is borrowed only during the call. Absent planes and container
+        framing have no BLOB. Pass nullptr for aggregate-only accounting.
     @return Combined top-level opcode counts for the value/NULL planes and
         plane-presence digest. Container bytes account for the remaining data.
     @throws std::exception On unsupported input or incomplete byte accounting.
 */
-template<class SV>
+template<class SV, class Observer>
 bm::serialization_opcode_profile profile_sparse_vector(const unsigned char* data,
-                                                       size_t size)
+                                                       size_t size, Observer observe)
 {
     bm::serialization_profile_streambuf view(data, size);
     std::istream stream(&view);
@@ -208,6 +233,20 @@ bm::serialization_opcode_profile profile_sparse_vector(const unsigned char* data
 
     bm::serialization_opcode_profile profile;
     bm::serialization_opcode_collector<typename SV::bvector_type> collector;
+    auto add_blob = [&](std::optional<unsigned> row, size_t offset, size_t length)
+    {
+        if constexpr (std::is_same_v<Observer, std::nullptr_t>)
+        {
+            collector.add_blob(data + offset, length, profile);
+        }
+        else
+        {
+            bm::serialization_opcode_profile part;
+            collector.add_blob(data + offset, length, part);
+            profile.add(part);
+            observe(row, offset, static_cast<const bm::serialization_opcode_profile&>(part));
+        }
+    };
     size_t end = 0;
     for (unsigned i = 0; i < index.rows(); ++i)
     {
@@ -222,7 +261,7 @@ bm::serialization_opcode_profile profile_sparse_vector(const unsigned char* data
         {
             throw std::logic_error("Invalid sparse-vector plane extent");
         }
-        collector.add_blob(data + offset, length, profile);
+        add_blob(i, offset, length);
         end = offset + length;
     } // for i
     if (digest_size)
@@ -232,11 +271,22 @@ bm::serialization_opcode_profile profile_sparse_vector(const unsigned char* data
         {
             throw std::logic_error("Invalid sparse-vector digest extent");
         }
-        collector.add_blob(data + offset, digest_size, profile);
+        add_blob(std::nullopt, offset, digest_size);
     }
     profile.container_bytes = size - profile.bytes;
     profile.bytes = size;
     return profile;
+}
+
+/** Profile a complete sparse vector without collecting individual plane profiles.
+    @tparam SV Matching sparse-vector type.
+    @param data Borrowed serialized bytes. @param size Exact object length.
+    @return Whole-file profile including the plane digest and container bytes.
+*/
+template<class SV>
+bm::serialization_opcode_profile profile_sparse_vector(const unsigned char* data, size_t size)
+{
+    return bm::profile_sparse_vector<SV>(data, size, nullptr);
 }
 
 // ----------------------------------------------------------------------
