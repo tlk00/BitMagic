@@ -17,6 +17,7 @@ CONDITIONS OF ANY KIND, either express or implied.
 #include <ostream>
 #include <istream>
 #include <limits>
+#include <type_traits>
 #include "bmdef.h"
 #include "bmconst.h"
 #include "bmsparsevec_serial.h"
@@ -583,6 +584,20 @@ public:
         @return True on successful decode and final positioning.
     */
     bool deserialize(SV& sv, std::istream& stream, const bvector_type* mask = 0);
+
+    /** Restore a complete RSC written with a replacement presence plane.
+        @param sv Writable RSC owning its NULL plane. No external XOR plan.
+        @param stream Seekable input at the beginning of the RSC.
+        @param restore Borrowed inverse transform. Called once with the
+            mutable decoded bitmap, original logical size and dense count.
+            Replace the bitmap in place or throw on invalid input. No RSC
+            access is safe until this function succeeds.
+        @return True after normal count validation and Rank-Select sync.
+        @note The enclosing format must identify transformed objects.
+              Failure can leave a partially populated, unsynchronized target.
+    */
+    template<class RestoreNull>
+    bool deserialize_with_null(SV& sv, std::istream& stream, RestoreNull restore);
     /** Construct reusable plane indexes without restoring the full vector.
         @param index Output indexes for this exact BLOB.
         @param stream Seekable input positioned at the object start.
@@ -598,10 +613,13 @@ private:
         @param mask Optional logical selection.
         @param build Optional index construction target.
         @param digest_size Optional digest length output, valid on success.
+        @param restore Per-call inverse for a transformed RSC NULL plane.
         @return True if the complete operation succeeded.
     */
+    template<class RestoreNull = std::nullptr_t>
     bool read(SV& sv, std::istream& stream, const bvector_type* mask,
-              deserialization_index_type* build, size_t* digest_size = 0);
+              deserialization_index_type* build, size_t* digest_size = 0,
+              RestoreNull restore = nullptr);
     /** Seek to a checked object-relative offset.
         @param stream Borrowed stream.
         @param origin Physical object start.
@@ -1239,6 +1257,19 @@ bool streams_sparse_vector_deserializer<SV>::deserialize(
 }
 
 template<class SV>
+template<class RestoreNull>
+bool streams_sparse_vector_deserializer<SV>::deserialize_with_null(
+    SV& sv, std::istream& stream, RestoreNull restore)
+{
+    static_assert(SV::is_rsc_support::value, "Requires an RSC vector");
+    if (sv.is_null_external() || this->bv_ref_ptr_)
+    {
+        return false;
+    }
+    return read(sv, stream, 0, 0, 0, restore);
+}
+
+template<class SV>
 bool streams_sparse_vector_deserializer<SV>::construct_deserialization_index(
     deserialization_index_type& index, std::istream& stream, size_t* digest_size)
 {
@@ -1247,10 +1278,12 @@ bool streams_sparse_vector_deserializer<SV>::construct_deserialization_index(
 }
 
 template<class SV>
+template<class RestoreNull>
 bool streams_sparse_vector_deserializer<SV>::read(
     SV& sv, std::istream& stream, const bvector_type* mask,
-    deserialization_index_type* build, size_t* digest_size)
+    deserialization_index_type* build, size_t* digest_size, RestoreNull restore)
 {
+    constexpr bool transformed = !std::is_same<RestoreNull, std::nullptr_t>::value;
     struct guard_type
     {
         streams_deserializer<bvector_type>& reader;
@@ -1275,6 +1308,10 @@ bool streams_sparse_vector_deserializer<SV>::read(
     else sv.clear_all(true, 0);
     if (header[1] == 'Z')
     {
+        if (transformed)
+        {
+            return false;
+        }
         if (build) build->reset(0);
         if (digest_size)
         {
@@ -1298,6 +1335,11 @@ bool streams_sparse_vector_deserializer<SV>::read(
     bm::decoder hdr(header);
     unsigned char version = 0;
     const unsigned planes = this->load_header(hdr, sv, version);
+    if (transformed && (!this->has_logical_size_ ||
+                        planes != sv.get_bmatrix().get_null_idx() + 1))
+    {
+        return false;
+    }
     const auto digest_offset = this->digest_offset_;
     if (!digest_offset || digest_offset < header_size ||
         digest_offset > (std::numeric_limits<size_t>::max)()) return false;
@@ -1408,7 +1450,10 @@ bool streams_sparse_vector_deserializer<SV>::read(
             this->null_decode_scratch_bv_.clear();
             bv = &this->null_decode_scratch_bv_;
         }
-        if (!this->bv_ref_ptr_) this->bv_ref_.add(bv, i);
+        if (!this->bv_ref_ptr_ && !(transformed && null_plane))
+        {
+            this->bv_ref_.add(bv, i);
+        }
         reader_.unset_deserialization_index(); reader_.unset_block_digest_vector();
         if (build) reader_.set_deserialization_index_construct(build->construct_row(i));
         else if (selection && !(null_plane && SV::is_rsc_support::value) &&
@@ -1425,6 +1470,17 @@ bool streams_sparse_vector_deserializer<SV>::read(
         if (!seek(stream, origin, offset)) return false;
         streams_decoder input(stream);
         if (!reader_.deserialize(*bv, input)) return false;
+        if constexpr (transformed)
+        {
+            if (null_plane)
+            {
+                restore(*bv, this->logical_size_, this->sv_size_);
+                if (this->is_final_ == bm::finalization::READONLY)
+                {
+                    bv->optimize_freeze(this->temp_block_, bvector_type::opt_compress);
+                }
+            }
+        }
         if constexpr (SV::is_remap_support::value)
             if (offset == previous)
             {

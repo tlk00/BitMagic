@@ -18910,6 +18910,69 @@ void SparseVectorLogicalSizeTest()
         throw std::runtime_error("Mixed string header positioning differs");
 }
 
+/// Verify an application-supplied NULL inverse, including rejection before
+/// Rank-Select sync and reuse of both stream codecs for an ordinary RSC.
+void RscTransformedNullSerializationTest()
+{
+    using Rsc = rsc_sparse_vector_u32;
+    Rsc source;
+    source.push_back(0, 0);
+    source.push_back(65537, 7);
+    source.resize(65555);
+    source.sync();
+    source.freeze();
+    bvect wire;
+    wire.set(65536); // The first assigned position is implicit.
+    bm::sparse_vector_serializer<Rsc> writer;
+    writer.set_xor_ref(true);
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    bm::streams_encoder output(stream);
+    if (!writer.serialize(source, output, &wire) || !output.finish() ||
+        !source.in_sync() || source.is_null(0) || source.get(65537) != 7)
+    {
+        throw std::runtime_error("Transformed RSC write changed its source");
+    }
+    bm::streams_encoder next(stream);
+    if (!writer.serialize(source, next) || !next.finish())
+    {
+        throw std::runtime_error("Ordinary RSC write after transformed NULL failed");
+    }
+    bm::streams_sparse_vector_deserializer<Rsc> reader;
+    Rsc target;
+    bool rejected = false;
+    try
+    {
+        reader.deserialize_with_null(target, stream, [](bvect&, bm::id64_t, bm::id64_t) {});
+    }
+    catch (const std::logic_error&)
+    {
+        rejected = true;
+    }
+    if (!rejected || target.in_sync())
+    {
+        throw std::runtime_error("Incomplete RSC inverse accepted");
+    }
+    stream.seekg(0);
+    unsigned calls = 0;
+    auto restore = [&](bvect& plane, bm::id64_t size, bm::id64_t dense)
+    {
+        ++calls;
+        if (size != source.size() || dense != 2 || plane.compare(wire))
+        {
+            throw std::runtime_error("Invalid RSC inverse arguments");
+        }
+        plane.shift_right();
+        plane.set(0);
+    };
+    reader.set_finalization(bm::finalization::READWRITE);
+    if (!reader.deserialize_with_null(target, stream, restore) || calls != 1 ||
+        !target.in_sync() || target.is_ro() || !target.equal(source) ||
+        !reader.deserialize(target, stream) || calls != 1 || !target.equal(source))
+    {
+        throw std::runtime_error("Transformed and ordinary RSC streams differ");
+    }
+}
+
 void RscTrailingNullSerializationTest()
 {
     // Captured version 1 BLOBs: one value (7), and an all-NULL vector.
@@ -19002,6 +19065,7 @@ void RscTrailingNullSerializationTest()
 
 void SparseVectorFileSerializationTest()
 {
+    RscTransformedNullSerializationTest();
     RscTrailingNullSerializationTest();
     SparseVectorLogicalSizeTest();
     StringSparseVectorStreamTest();

@@ -334,8 +334,16 @@ public:
         @tparam OUT Output channel implementing the bvector serialization contract.
         @param sv Integer, rank-select compressed, or string sparse vector.
         @param out Output channel; the caller owns completion via finish().
+        @param wire_null Optional replacement for the owned RSC presence plane.
+            Borrowed for this call only. The caller signals the transform in
+            its enclosing format and supplies the inverse to
+            streams_sparse_vector_deserializer::deserialize_with_null().
+            The logical size and dense count still describe the original RSC.
+            The replacement is independent of XOR coding of the value planes.
+            Externally supplied XOR plans are incompatible with this option.
         @return True if all bytes and header patches were accepted.
-        @note Produces the RAM format verbatim. I/O exceptions propagate.
+        @note Without a replacement this produces the RAM format verbatim.
+              I/O exceptions propagate.
               Output must be unbound on entry and support patching. On return
               its buffer is unbound; false leaves an incomplete output object.
         @code
@@ -346,7 +354,8 @@ public:
         if (ok) ok = output.finish();
         @endcode
     */
-    template<class OUT> bool serialize(const SV& sv, OUT& out);
+    template<class OUT>
+    bool serialize(const SV& sv, OUT& out, const bvector_type* wire_null = 0);
 
     /** Get access to the underlying bit-vector serializer
         This access can be used to fine tune compression settings
@@ -1852,10 +1861,17 @@ void sparse_vector_serializer<SV>::serialize(const SV&  sv,
 
 template<typename SV>
 template<class OUT>
-bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out)
+bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
+                                             const bvector_type* wire_null)
 {
     if (!out.is_good())
         return false;
+    if (wire_null)
+    {
+        bm::serialization_require(SV::is_rsc_support::value &&
+            !sv.is_null_external() && !bv_ref_ptr_ &&
+            sv.get_bmatrix().get_null_idx() + 1 == sv.get_bmatrix().rows());
+    }
     // Every exit releases borrowed buffers and internal XOR references.
     struct guard_type
     {
@@ -1897,10 +1913,15 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out)
         else
         {
             bm::xor_sim_params params;
-            build_xor_ref_vector(sv, skip_null);
-            bvs_.set_ref_vectors(&bv_ref_);
-            if (bvs_.compute_sim_model(sim_model_, bv_ref_, params))
-                bvs_.set_sim_model(&sim_model_);
+            build_xor_ref_vector(sv, skip_null || wire_null);
+            if (bv_ref_.size())
+            {
+                bvs_.set_ref_vectors(&bv_ref_);
+                if (bvs_.compute_sim_model(sim_model_, bv_ref_, params))
+                {
+                    bvs_.set_sim_model(&sim_model_);
+                }
+            }
         }
     }
     stream_offsets_.resize(0);
@@ -1914,7 +1935,13 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out)
         stream_offsets_.push_back(bm::id64_t(offset));
         wide |= offset > bm::id_max32;
         plane_off_vect_.push_back(unsigned(offset));
-        if (is_xor_ref())
+        if (wire_null && i == null_idx)
+        {
+            // The last plane has different coordinates from all XOR sources.
+            bvs_.set_ref_vectors(0);
+            bv = wire_null;
+        }
+        else if (is_xor_ref())
         {
             const auto* refs = bv_ref_ptr_ ? bv_ref_ptr_ : &bv_ref_;
             bvs_.set_curr_ref_idx(unsigned(refs->find_bv(bv)));
