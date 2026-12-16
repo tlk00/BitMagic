@@ -19758,6 +19758,7 @@ static void BVectorLargeSuperblockStreamGrowthTest()
 
 void BVectorStreamSerializationTest()
 {
+    serialization_allocator_test::CheckEmptyVectorSerialization();
     BVectorLargeSuperblockStreamGrowthTest();
     cout << "BVectorStreamSerializationTest()" << endl;
     typedef bm::serializer<bvect> serializer_type;

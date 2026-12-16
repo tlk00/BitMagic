@@ -137,18 +137,21 @@ struct bv_statistics
         } // for i
     }
 
-    /// add serialization correction (sandbox for override)
+    /// Add trial space and a safety margin to the serialization size estimate.
     void add_scorrection() BMNOEXCEPT
     {
-        // Allow one full bit-block for speculative compression, including
-        // XOR products of GAP blocks. This is rewind room, not a bound on
-        // cumulative expansion if several XOR products are kept.
+        // Allow one full bit-block for speculative compression and rollback.
         if (bit_blocks || gap_blocks)
+        {
             max_serialize_mem += sizeof(bm::word_t) * bm::set_block_size;
-        // 10% increment
-        size_t safe_inc = max_serialize_mem / 15;
-        if (!safe_inc) safe_inc = 1024;
-        max_serialize_mem += safe_inc;
+        }
+        // Add 1/15 (about 6.67%) and reserve at least 1024 bytes in total.
+        // Even empty vectors may carry a size, GAP levels and a bookmark.
+        max_serialize_mem += max_serialize_mem / 15;
+        if (max_serialize_mem < 1024)
+        {
+            max_serialize_mem = 1024;
+        }
     }
 };
 

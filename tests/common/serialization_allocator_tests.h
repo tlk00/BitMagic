@@ -1,12 +1,14 @@
-// Allocator propagation regression shared by the 32- and 64-bit stress suites.
+// Allocator and buffer sizing regressions shared by both stress suites.
 #ifndef BM_SERIALIZATION_ALLOCATOR_TESTS_H__
 #define BM_SERIALIZATION_ALLOCATOR_TESTS_H__
 #include <cassert>
 #include "bm.h"
 #include "bmserial.h"
+#include <cstring>
 #include <type_traits>
 #include <utility>
 #include <iostream>
+#include <vector>
 
 namespace serialization_allocator_test
 {
@@ -792,6 +794,71 @@ inline void CheckStatisticsAggregation()
         assert(total.gap_levels[i] == 0);
         assert(total.gaps_by_level[i] == 0);
     } // for i
+}
+
+/** Check caller-owned and managed buffers for empty vectors. Exercise the
+    optional size field, GAP levels and each bookmark offset width with
+    exactly the capacity reported by calc_stat().
+*/
+inline
+void CheckEmptyVectorSerialization()
+{
+    const BV::size_type sizes[] = {
+        0, 1, 12345, bm::gap_max_bits, bm::gap_max_bits + 1,
+#ifdef BM64ADDR
+        bm::id_max32 + 1,
+#endif
+        bm::id_max
+    };
+    // Bookmark interval and expected record size, including the opcode.
+    const std::pair<unsigned, unsigned> bookmarks[] = {
+        {0, 0}, {4, 3}, {16, 4}, {256, 5}
+    };
+    Serializer writer;
+    writer.set_compression_level(6);
+    Serializer::buffer managed;
+    for (auto size : sizes)
+    {
+        BV source;
+        source.resize(size);
+        BV::statistics stat;
+        source.calc_stat(&stat);
+        assert(stat.max_serialize_mem >= 1024);
+        std::vector<unsigned char> bytes(stat.max_serialize_mem);
+        const auto default_size = bm::serialize(source, bytes.data());
+        assert(default_size && default_size <= bytes.size());
+
+        BV::statistics optimized;
+        source.optimize(nullptr, BV::opt_compress, &optimized);
+        assert(optimized.max_serialize_mem >= 1024);
+        for (bool levels : {false, true})
+        {
+            writer.gap_length_serialization(levels);
+            const size_t omitted = levels ? 0 : sizeof(stat.gap_levels);
+            for (const auto& [interval, marker_size] : bookmarks)
+            {
+                writer.set_bookmarks(interval != 0, interval);
+                const auto len = writer.serialize(source, bytes.data(), bytes.size());
+                assert(len && len <= bytes.size());
+                assert(bool(bytes[0] & bm::BM_HM_NO_GAPL) == !levels);
+                assert(bool(bytes[0] & bm::BM_HM_RESIZE) == (size != bm::id_max));
+                assert(len == default_size - omitted + marker_size);
+                writer.serialize(source, managed, &optimized);
+                assert(managed.size() == len && len <= optimized.max_serialize_mem);
+                assert(std::memcmp(bytes.data(), managed.data(), len) == 0);
+
+                // OR deserialization only grows the destination.
+                BV restored;
+                if (size != bm::id_max)
+                {
+                    restored.resize(0);
+                }
+                assert(bm::deserialize(restored, bytes.data()) == len);
+                assert(restored.none() && restored.size() == size);
+            } // for interval
+        } // for levels
+    } // for size
+    std::cout << "Empty vector serialization buffer sizes OK" << std::endl;
 }
 
 inline void Run()
