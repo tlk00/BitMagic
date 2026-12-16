@@ -80,6 +80,65 @@ namespace bm
 
 const unsigned set_compression_max = 10;     ///< Maximum supported compression level
 const unsigned set_compression_default = 6; ///< Default compression level
+const unsigned sparse_max_l5 = 48;  ///< Level 5 sparse block cutoff.
+const unsigned sparse_max_l6 = 256; ///< Default sparse block cutoff.
+
+/** Codec settings replaced by a compression preset.
+    @internal
+    @ingroup bvserial
+    A sparse writer can temporarily replace this part of its bvector serializer.
+    Bookmarks, references, statistics, observers and scratch storage stay with
+    the serializer. Options independent of the preset also remain in effect.
+*/
+struct serializer_compression_settings
+{
+    /** Reset all preset options, including previous customizations.
+        @param level Valid compression level in [0, 10].
+    */
+    void init(unsigned level) BMNOEXCEPT;
+
+    /// Enable composed BWT and periodic trials with steps one and two.
+    void enable_block_selection() BMNOEXCEPT;
+
+    unsigned compression_level_ = bm::set_compression_default; ///< Active preset.
+    unsigned sparse_cutoff_ = bm::sparse_max_l6; ///< Sparse block cutoff.
+    bool block_endpoint_selection_ = false; ///< Compare BIT array endpoints.
+    bool gap_xor_enabled_ = false; ///< Try GAP exception coding.
+    bool arithmetic_enabled_ = false; ///< Try arithmetic coding.
+    bm::arithmetic_coding_mode arithmetic_coding_mode_ =
+        bm::arithmetic_coding_mode::all; ///< Eligible arithmetic alphabets.
+
+    bool sblock_correction_selection_ = false; ///< Compare correction encodings.
+    bool sblock_adaptive_enabled_ = false; ///< Try adaptive superblocks.
+    bool sblock_wave_enabled_ = false; ///< Try wave superblocks.
+    unsigned wave_experiment_ = 0; ///< Wave selection mode.
+    unsigned sblock_gap_tolerance_ = 100; ///< GAP grouping tolerance in percent.
+    bool sblock_large_enabled_ = false; ///< Try large superblocks.
+    bool sblock_selective_enabled_ = false; ///< Try per-block polarity.
+    unsigned sblock_large_inverse_limit_ = 196607; ///< Inverse group cutoff.
+
+    bool xor_candidate_trials_ = false; ///< Retain alternatives in new XOR models.
+    bool xor_ref8_h64_ = false; ///< Permit compact masks for 8-bit references.
+    bool joint_wire_ = false; ///< Share reference and residual bit packing.
+    unsigned single_delta_trials_ = 0; ///< Single-reference polarity trial count.
+    bool xor_gather_ = false; ///< Try parallel wave gather.
+    bool gather_deltas_ = false; ///< Allow positive plane distances in gathers.
+    bool gather_runner_up_ = false; ///< Try one additional gather recipe.
+
+    bool selection_enabled_ = false; ///< Compare whole-block transforms.
+    bool selection_compose_enabled_ = false; ///< Try periodic coding after BWT.
+    bool selection_step2_enabled_ = false; ///< Include step-two chains.
+    unsigned selection_bwt_min_gain_ = 0; ///< Required BWT saving in bytes.
+    bool bwt_enabled_ = false; ///< Enable BWT trials.
+    bool bwt_shared_enabled_ = false; ///< Reuse the whole-block transform.
+    bm::bwt_options bwt_options_; ///< Transform sampling and diagnostics.
+    bool periodic_enabled_ = false; ///< Enable periodic trials.
+    bool periodic_step1_start_reduction_ = false; ///< Reduce chain starts.
+    bool periodic_step1_first_start_ = false; ///< Encode first start separately.
+    unsigned periodic_step1_interleaved_ = 0; ///< Start/end interleaving mode.
+    bm::periodic_options periodic_options_; ///< Primary periodic search.
+    bm::periodic_options step2_options_; ///< Step-two periodic search.
+};
 
 /// Internal lazily constructed large-superblock selection storage.
 template<class BV> struct large_sblock_workspace;
@@ -112,8 +171,9 @@ struct sblock_bic_record
     @ingroup bvserial 
 */
 template<class BV>
-class serializer
+class serializer : private bm::serializer_compression_settings
 {
+    template<class SVect> friend class sparse_vector_serializer;
 public:
     typedef BV                                              bvector_type;
     typedef typename bvector_type::allocator_type           allocator_type;
@@ -305,35 +365,8 @@ public:
           sblock_gap_tolerance_ = percent; }
 
 
-private:
-    /// Exhaustive choice: ordinary, independent periodic step 1, whole-block BWT.
-    void set_block_selection_options()
-    {
-        bm::serialization_require(!bwt_enabled_ && !periodic_enabled_);
-        periodic_options_ = bm::periodic_options();
-        periodic_options_.min_step = periodic_options_.max_step = 1;
-        periodic_options_.order = 1; periodic_options_.sample = 1;
-        periodic_options_.min_length = 4; periodic_options_.max_holes = 1;
-        periodic_options_.max_chains = periodic_options_.formula_chains = 256;
-        periodic_options_.trial_budget = 2304;
-        bwt_options_ = bm::bwt_options();
-        bwt_options_.diagnostics = true;
-        selection_enabled_ = periodic_enabled_ = bwt_enabled_ = true;
-        selection_bwt_min_gain_ = selection_stats_.bwt_min_gain = 16;
-    }
-    void set_block_selection_compose_options()
-    {
-        set_block_selection_options();
-        selection_compose_enabled_ = selection_stats_.composed = true;
-    }
-public:
-    void set_block_selection_step2_options()
-    {
-        set_block_selection_compose_options();
-        step2_options_ = periodic_options_;
-        step2_options_.min_step = step2_options_.max_step = 2;
-        selection_step2_enabled_ = selection_stats_.step2 = true;
-    }
+    /// Enable composed step-one and step-two trials before enabling other transforms.
+    void set_block_selection_step2_options();
     /// Override the complete-record BWT saving threshold after selecting
     /// level 9/10 or enabling block selection. Zero still requires a strict win.
     void set_block_selection_bwt_min_gain(unsigned bytes)
@@ -1104,28 +1137,17 @@ private:
     bm::large_sblock_workspace<BV>* large_sblock_workspace_ = nullptr; ///< Constructed workspace, or null.
     /// Lazily construct and return exclusive large-superblock selection scratch.
     bm::large_sblock_workspace<BV>& large_sblock_scratch();
-    bool sblock_large_enabled_ = false;
-    bool sblock_selective_enabled_ = false; ///< Consider per-block polarities in post-selection.
-    unsigned sblock_large_inverse_limit_ = 196607;
     void select_large_sblocks(const BV& bv, buffer& baseline, buffer& selected);
-    bool block_endpoint_selection_ = false;
-    bool sblock_correction_selection_ = false;
     bm::heap_vector<unsigned char, allocator_type, true> sblock_correction_record_;
-    bool sblock_adaptive_enabled_ = false;
-    bool sblock_wave_enabled_ = false; ///< Enable opcode 108 wave compaction.
     void (*wave_score_observer_)(void*, const bm::sblock_wave_score_observation&) = nullptr; ///< Optional search observer.
     void* wave_score_context_ = nullptr; ///< Borrowed observer state.
-    unsigned wave_experiment_ = 0; ///< 0=108, 1=both, 2=109 only, 3=gate, 4=tree.
     bm::sblock_hier_model<allocator_type> hier_model_; ///< Retained hierarchical wave workspace.
     bm::sblock_wave_adaptive_model<allocator_type> sblock_wave_model_; ///< Reused opcode 108 workspace.
     bm::heap_vector<unsigned, allocator_type, true> sblock_original_values_;
-    unsigned sblock_gap_tolerance_ = 100;
     buffer sblock_adaptive_buffer_;
     buffer sblock_adaptive_best_buffer_;
     bm::heap_vector<unsigned, allocator_type, true> sblock_adaptive_values_;
     bm::heap_vector<unsigned, allocator_type, true> sblock_adaptive_corrections_;
-    bm::arithmetic_coding_mode arithmetic_coding_mode_ = bm::arithmetic_coding_mode::all; ///< Eligible arithmetic alphabets.
-    bool arithmetic_enabled_ = false; ///< Nibble presets at L7/L8, byte/nibble competition at L9+.
     bm::heap_vector<unsigned char, allocator_type, true> residual_layout_buffer_; ///< Retained alternate-layout winner.
     bm::heap_vector<unsigned char, allocator_type, true> arithmetic_candidate_; ///< Retained trial bytes.
     bm::heap_vector<bm::word_t, allocator_type, true> arithmetic_words_; ///< Retained copied-word workspace for opcode 107.
@@ -1140,7 +1162,6 @@ private:
     bm::heap_vector<bm::gap_word_t, allocator_type, true> gap_xor_cleaned_; ///< Cleaned GAP scratch.
     bm::heap_vector<bm::gap_word_t, allocator_type, true> gap_xor_positions_; ///< Exception positions.
     bm::heap_vector<bm::gap_word_t, allocator_type, true> gap_xor_corrected_; ///< Delta-corrected positions.
-    bool gap_xor_enabled_ = false;
     buffer gap_xor_best_buffer_;
     serializer(const serializer&);
     serializer& operator=(const serializer&);
@@ -1153,14 +1174,8 @@ private:
     typedef typename allocator_type::allocator_pool_type    allocator_pool_type;
 
 private:
-    bool               selection_enabled_ = false;
-    bool bwt_shared_enabled_ = false;
     bm::id64_t bwt_full_transforms_ = 0;
     buffer bwt_unpacked_trial_buffer_;
-    bool               selection_compose_enabled_ = false;
-    bool               selection_step2_enabled_ = false;
-    unsigned           selection_bwt_min_gain_ = 0;
-    bm::periodic_options step2_options_;
     block_selection_statistics_type selection_stats_;
     bm::bwt_block_observation last_bwt_observation_; ///< Current candidate metadata, not a history.
     bm::periodic_order_block last_periodic_observation_; ///< Current periodic candidate metadata.
@@ -1168,16 +1183,9 @@ private:
     buffer             selection_native_buffer_; ///< Retained native baseline for transform comparison.
     buffer             selection_best_buffer_;
     buffer             selection_nonbwt_buffer_;
-    bool               bwt_enabled_ = false;
-    bool               periodic_enabled_ = false;
-    bool               periodic_step1_start_reduction_ = false;
-    bool               periodic_step1_first_start_ = false;
-    unsigned           periodic_step1_interleaved_ = 0;
-    bm::periodic_options periodic_options_;
     periodic_statistics_type periodic_stats_;
     bm::periodic_search_workspace<allocator_type> periodic_workspace_; ///< Retained bounded search scratch.
     bm::id64_t periodic_vector_index_ = 0;
-    bm::bwt_options    bwt_options_;
     bwt_statistics_type bwt_stats_;
     bm::id64_t bwt_vector_index_ = 0;
     bm::bwt_full_workspace<allocator_type> bwt_full_workspace_;
@@ -1202,7 +1210,6 @@ private:
     unsigned        sb_range_;     ///< Desired bookmarks interval
 
     bm::word_t*     temp_block_;
-    unsigned        compression_level_;
     bool            own_temp_block_;
     
     bool            optimize_; ///< flag to optimize the input vector
@@ -1217,15 +1224,8 @@ private:
     void (*xor_trial_observer_)(void*, const xor_trial_observation&) = nullptr; ///< Optional trial observer.
     void* xor_trial_context_ = nullptr; ///< Borrowed observer state.
     xor_trial_statistics xor_trial_stats_; ///< Optional-mode counters; no dynamic storage.
-    bool joint_wire_ = false; ///< Enable shared reference and residual bit packing.
-    unsigned single_delta_trials_ = 0; ///< Direct and inverted single-reference trial count.
     bm::gather_window<BV> gather_window_; ///< Borrowed reference blocks and retained GAP expansions.
     bm::word_t* gather_workspace_ = nullptr; ///< Base residual and polarity trial block.
-    bool gather_deltas_ = false; ///< Allow positive plane distances in gather records.
-    bool gather_runner_up_ = false; ///< Enable one extra gather compression trial.
-    bool xor_gather_ = false; ///< Enable depth-16 parallel gather.
-    bool xor_ref8_h64_ = false; ///< Permit compact masks for single 8-bit references.
-    bool xor_candidate_trials_ = false; ///< Four-recipe policy for newly built models.
     const bv_ref_vector_type* ref_vect_; ///< ref.vector for XOR compression
     const xor_sim_model_type* sim_model_; ///< similarity model matrix
     bm::xor_scanner<BV>       xor_scan_; ///< scanner for XOR similarity
@@ -1234,7 +1234,6 @@ private:
     bm::word_t*               xor_tmp1_;
     bm::word_t*               xor_tmp2_;
 
-    unsigned      sparse_cutoff_;   ///< number of bits per blocks to consider sparse
 
     bool            bic_drange_ = true;         ///< bic dynamic range compression flag
     bm::word_t*     gap_recalc_tmp_block0_ = 0; ///< tmp area for GAP reduction
@@ -4119,10 +4118,6 @@ inline bool bwt_is_bic_marker(unsigned char marker) BMNOEXCEPT
     }
 }
 
-const unsigned sparse_max_l5 = 48;
-const unsigned sparse_max_l6 = 256;
-
-
 // -------------------------------------
 // aux flags for header v2-v3 masks
 
@@ -4290,13 +4285,11 @@ serializer<BV>::serializer(const allocator_type&   alloc,
   byte_order_serial_(true),
   sb_bookmarks_(false),
   sb_range_(0),
-  compression_level_(bm::set_compression_default),
   header_flag_(0),
   ref_vect_(0),
   sim_model_(0),
   ref_idx_(0),
-  xor_tmp_block_(0),
-  sparse_cutoff_(sparse_max_l6)
+  xor_tmp_block_(0)
 {
     block_positions_.resize(bm::gap_max_bits);
     if (temp_block == 0)
@@ -4324,13 +4317,11 @@ serializer<BV>::serializer(bm::word_t*    temp_block)
   byte_order_serial_(true),
   sb_bookmarks_(false),
   sb_range_(0),
-  compression_level_(bm::set_compression_default),
   header_flag_(0),
   ref_vect_(0),
   sim_model_(0),
   ref_idx_(0),
-  xor_tmp_block_(0),
-  sparse_cutoff_(sparse_max_l6)
+  xor_tmp_block_(0)
 {
     block_positions_.resize(bm::gap_max_bits);
     if (temp_block == 0)
@@ -4405,21 +4396,35 @@ void serializer<BV>::reset_compression_stats() BMNOEXCEPT
         compression_stat_[i] = 0;
 }
 
-template<class BV>
-void serializer<BV>::set_compression_level(unsigned clevel) BMNOEXCEPT
+inline
+void serializer_compression_settings::enable_block_selection() BMNOEXCEPT
 {
-    if (clevel > bm::set_compression_max)
-        return;
+    BM_ASSERT(!bwt_enabled_ && !periodic_enabled_);
+    periodic_options_ = bm::periodic_options();
+    periodic_options_.min_step = periodic_options_.max_step = 1;
+    step2_options_ = periodic_options_;
+    step2_options_.min_step = step2_options_.max_step = 2;
+    bwt_options_ = bm::bwt_options();
+    bwt_options_.diagnostics = true;
+    selection_enabled_ = periodic_enabled_ = bwt_enabled_ = true;
+    selection_compose_enabled_ = selection_step2_enabled_ = true;
+    selection_bwt_min_gain_ = 16;
+}
+
+inline
+void serializer_compression_settings::init(unsigned clevel) BMNOEXCEPT
+{
+    BM_ASSERT(clevel <= bm::set_compression_max);
+    *this = bm::serializer_compression_settings();
     compression_level_ = clevel;
     arithmetic_enabled_ = clevel >= 7;
     arithmetic_coding_mode_ = (clevel == 7 || clevel == 8) ?
         bm::arithmetic_coding_mode::nibble : bm::arithmetic_coding_mode::all;
     xor_candidate_trials_ = xor_ref8_h64_ = joint_wire_ = clevel >= 7;
     single_delta_trials_ = clevel >= 7 ? 2u : 0u;
-    gather_runner_up_ = false;
     xor_gather_ = clevel >= 8;
     gather_deltas_ = clevel >= 8;
-    sparse_cutoff_ = clevel == 5 ? sparse_max_l5 : sparse_max_l6;
+    sparse_cutoff_ = clevel == 5 ? bm::sparse_max_l5 : bm::sparse_max_l6;
     block_endpoint_selection_ = sblock_correction_selection_ = clevel >= 7;
     gap_xor_enabled_ = sblock_adaptive_enabled_ = clevel >= 8;
     sblock_wave_enabled_ = clevel >= 8;
@@ -4428,27 +4433,37 @@ void serializer<BV>::set_compression_level(unsigned clevel) BMNOEXCEPT
     wave_experiment_ = clevel == 10 ? 1u : clevel >= 8 ? 4u : 0u;
     sblock_large_enabled_ = clevel >= 8;
     sblock_selective_enabled_ = clevel >= 8;
-    sblock_large_inverse_limit_ = 196607;
-    sblock_gap_tolerance_ = 100;
-    bwt_enabled_ = periodic_enabled_ = false;
-    selection_enabled_ = selection_compose_enabled_ = false;
-    selection_step2_enabled_ = bwt_shared_enabled_ = false;
-    periodic_step1_start_reduction_ = periodic_step1_first_start_ = false;
-    periodic_step1_interleaved_ = 0;
-    selection_bwt_min_gain_ = 0;
-    bwt_options_ = bm::bwt_options();
-    periodic_options_ = bm::periodic_options();
-    step2_options_ = bm::periodic_options();
-    selection_stats_ = block_selection_statistics_type();
     if (clevel >= 9)
     {
-        // One original-polarity transform, shared by retained 72/96 candidates.
-        // The chain search stays within the established step-1/step-2 policy.
-        set_block_selection_step2_options();
-        set_periodic_step1_interleaved(4);
-        set_bwt_shared_options(true);
-        set_block_selection_bwt_min_gain(clevel == 9 ? 16 : 1);
+        enable_block_selection();
+        periodic_step1_start_reduction_ = periodic_step1_first_start_ = true;
+        periodic_step1_interleaved_ = 4;
+        bwt_shared_enabled_ = true;
+        selection_bwt_min_gain_ = clevel == 9 ? 16 : 1;
     }
+}
+
+template<class BV>
+void serializer<BV>::set_block_selection_step2_options()
+{
+    bm::serialization_require(!bwt_enabled_ && !periodic_enabled_);
+    enable_block_selection();
+    selection_stats_.bwt_min_gain = selection_bwt_min_gain_;
+    selection_stats_.composed = selection_stats_.step2 = true;
+}
+
+template<class BV>
+void serializer<BV>::set_compression_level(unsigned clevel) BMNOEXCEPT
+{
+    if (clevel > bm::set_compression_max)
+    {
+        return;
+    }
+    bm::serializer_compression_settings::init(clevel);
+    selection_stats_ = block_selection_statistics_type();
+    selection_stats_.bwt_min_gain = selection_bwt_min_gain_;
+    selection_stats_.composed = selection_compose_enabled_;
+    selection_stats_.step2 = selection_step2_enabled_;
 }
 
 template<class DEC, class BLOCK_IDX, class Alloc>

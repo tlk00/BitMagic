@@ -28224,6 +28224,7 @@ int main(int argc, char *argv[])
     if (is_sv_ser || is_all)
     {
         sparse_serial_test::RunLevelFixtures<bvect>(is_pedantic);
+        sparse_serial_test::RunNullLevelFixtures<bvect>(is_pedantic);
         sparse_serial_test::RunOpcodeFixtures<bvect>();
         sparse_serial_test::RunSuperblockFixtures<bvect>();
         CheckAllocLeaks(false);

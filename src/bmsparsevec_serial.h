@@ -215,14 +215,29 @@ public:
 
     /** Select the compression preset for the plane digest and all bit planes.
         @param level Bvector compression level (0 through 10).
+        A valid level clears the NULL override. Invalid levels change neither preset.
         @note Apply any custom bvector options after selecting the preset.
     */
-    void set_compression_level(unsigned level) BMNOEXCEPT
-        { bvs_.set_compression_level(level); }
+    void set_compression_level(unsigned level) BMNOEXCEPT;
 
-    /// Return the active plane compression preset.
+    /// Return the compression level used for the digest and value planes.
     unsigned get_compression_level() const BMNOEXCEPT
         { return bvs_.get_compression_level(); }
+
+    /** Override the preset for the serialized NULL (presence) bitmap.
+        @param level Bvector compression level (0 through 10). Invalid levels
+            leave the current override unchanged.
+        Applies to a replacement wire bitmap as well. Omitted planes stay
+        omitted. A matching level uses the main serializer's customizations.
+        A different level selects its own codec defaults while retaining
+        bookmarks, the original XOR reference list and the similarity model.
+        @sa set_compression_level
+    */
+    void set_null_compression_level(unsigned level) BMNOEXCEPT;
+
+    /// Return the effective NULL level, which defaults to the value level.
+    unsigned get_null_compression_level() const BMNOEXCEPT
+        { return use_null_settings_ ? null_settings_.compression_level_ : get_compression_level(); }
 
     /**
         Add skip-markers for faster range deserialization
@@ -391,6 +406,20 @@ protected:
 private:
     sparse_vector_serializer(const sparse_vector_serializer&) = delete;
     sparse_vector_serializer& operator=(const sparse_vector_serializer&) = delete;
+
+    /** Write one plane using its effective preset and restore the main settings.
+        @param bv Borrowed plane after any wire substitution.
+        @param i Matrix row being emitted.
+        @param null_idx NULL row index, zero for a non-nullable matrix.
+        @param args Borrowed buffer and capacity or buffered output channel.
+        @return Byte count for RAM output or success flag for channel output.
+    */
+    template<class... Args>
+    auto serialize_plane(const bvector_type& bv, unsigned i, unsigned null_idx,
+                         Args&... args);
+
+    bm::serializer_compression_settings null_settings_; ///< Optional NULL preset.
+    bool use_null_settings_ = false; ///< Follow the main level until overridden.
 
 protected:
     bm::serializer<bvector_type>     bvs_;
@@ -1463,6 +1492,52 @@ size_t sparse_vector_deserialization_index<BV>::memory_used() const BMNOEXCEPT
 // -------------------------------------------------------------------------
 
 template<typename SV>
+void sparse_vector_serializer<SV>::set_compression_level(unsigned level) BMNOEXCEPT
+{
+    if (level <= bm::set_compression_max)
+    {
+        bvs_.set_compression_level(level);
+        use_null_settings_ = false;
+    }
+}
+
+template<typename SV>
+void sparse_vector_serializer<SV>::set_null_compression_level(unsigned level) BMNOEXCEPT
+{
+    if (level <= bm::set_compression_max)
+    {
+        null_settings_.init(level);
+        use_null_settings_ = true;
+    }
+}
+
+template<typename SV>
+template<class... Args>
+auto sparse_vector_serializer<SV>::serialize_plane(
+    const bvector_type& bv, unsigned i, unsigned null_idx, Args&... args)
+{
+    if (!null_idx || i != null_idx ||
+        get_null_compression_level() == get_compression_level())
+    {
+        return bvs_.serialize(bv, args...);
+    }
+
+    /** @internal Restore even on a failed stream write or a throwing observer.
+        The public level setter would discard custom options and statistics.
+    */
+    struct settings_guard
+    {
+        bm::serializer_compression_settings& active; ///< Borrowed serializer settings.
+        bm::serializer_compression_settings saved; ///< Main preset with overrides.
+
+        /// Restore the active settings without resetting counters or scratch.
+        ~settings_guard() { active = saved; }
+    } guard = { bvs_, bvs_ };
+    guard.active = null_settings_;
+    return bvs_.serialize(bv, args...);
+}
+
+template<typename SV>
 sparse_vector_serializer<SV>::sparse_vector_serializer()
 : bv_ref_ptr_(0)
 {
@@ -1723,8 +1798,8 @@ void sparse_vector_serializer<SV>::serialize(const SV&  sv,
             BM_ASSERT(idx != bv_ref_.not_found());
             bvs_.set_curr_ref_idx(idx);
         }
-        size_t buf_size = (size_t)
-            bvs_.serialize(*bv, buf_ptr, sv_stat.max_serialize_mem);
+        size_t buf_size = size_t(serialize_plane(*bv, i, null_idx, buf_ptr,
+                                                 sv_stat.max_serialize_mem));
 #ifdef BM_TRACE_SV_DESERIAL
         if (i == 43)
         {
@@ -1946,7 +2021,10 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
             const auto* refs = bv_ref_ptr_ ? bv_ref_ptr_ : &bv_ref_;
             bvs_.set_curr_ref_idx(unsigned(refs->find_bv(bv)));
         }
-        if (!bvs_.serialize(*bv, out)) return false;
+        if (!serialize_plane(*bv, i, null_idx, out))
+        {
+            return false;
+        }
     }
     bvs_.set_ref_vectors(0);
     if constexpr (SV::is_remap_support::value)

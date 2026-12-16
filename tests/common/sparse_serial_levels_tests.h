@@ -2,9 +2,14 @@
 #define BM_TEST_SPARSE_SERIAL_LEVELS_H
 
 #include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <sstream>
 #include <type_traits>
 #include <cstdint>
 #include <limits>
+#include <vector>
+#include <bmfio.h>
 #include <bmserial_profile.h>
 #include "stress_workload.h"
 
@@ -255,11 +260,13 @@ void FixtureWriter<SV>::disable_arithmetic_coding()
     @param gather Exercise indexed and masked reads.
     @param profile Collect opcode counts from the serialized planes.
     @param disable_arithmetic Exclude arithmetic candidates after applying the preset.
+    @param null_level Optional NULL preset. An out-of-range value leaves it inherited.
     @return Collected opcode profile, or an empty profile when profiling is disabled.
 */
 template<class SV>
 bm::serialization_opcode_profile CheckOne(const SV& source, unsigned level,
-    bool xor_refs, bool gather, bool profile = false, bool disable_arithmetic = false)
+    bool xor_refs, bool gather, bool profile = false, bool disable_arithmetic = false,
+    unsigned null_level = bm::set_compression_max + 1)
 {
     using C = Codecs<SV>;
     using BV = typename SV::bvector_type;
@@ -272,13 +279,24 @@ bm::serialization_opcode_profile CheckOne(const SV& source, unsigned level,
         std::cout << (SV::is_rsc_support::value ? "RSC " : "integer ")
                   << (std::is_signed<typename SV::value_type>::value ? "signed " : "unsigned ")
                   << sizeof(typename SV::value_type)*8 << "-bit ";
-    std::cout << "level=" << level << " XOR=" << xor_refs
-              << " size=" << source.size() << std::endl;
     FixtureWriter<SV> writer;
     writer.set_compression_level(level);
+    assert(writer.get_null_compression_level() == level);
+    if (null_level <= bm::set_compression_max)
+    {
+        writer.set_null_compression_level(null_level);
+    }
+    else
+    {
+        null_level = level;
+    }
+    std::cout << "level=" << level << " NULL=" << null_level
+              << " XOR=" << xor_refs << " size=" << source.size() << std::endl;
     assert(writer.get_compression_level() == level);
     writer.set_compression_level(bm::set_compression_max+1);
+    writer.set_null_compression_level(bm::set_compression_max + 1);
     assert(writer.get_compression_level() == level);
+    assert(writer.get_null_compression_level() == null_level);
     writer.set_xor_ref(xor_refs);
     if (disable_arithmetic)
     {
@@ -299,6 +317,8 @@ bm::serialization_opcode_profile CheckOne(const SV& source, unsigned level,
     for (unsigned repeat = 0; repeat < 2; ++repeat)
         assert(writer.serialize(source, channel));
     assert(channel.finish());
+    assert(writer.get_compression_level() == level);
+    assert(writer.get_null_compression_level() == null_level);
     io.write("TRAILER", 7);
     const std::string bytes = io.str();
     assert(bytes.size() == 6+2*ram.size()+7);
@@ -568,6 +588,214 @@ template<class BV> void RunSuperblockFixtures()
 
 }
 
+/** Compare the bytes of a single plane, including the omitted-plane case.
+    @param a First borrowed RAM layout.
+    @param b Second borrowed layout with the same matrix dimensions.
+    @param row Valid matrix row in both layouts.
+    @return True if the two records are identical.
+*/
+template<class SV>
+bool SamePlane(const bm::sparse_vector_serial_layout<SV>& a,
+               const bm::sparse_vector_serial_layout<SV>& b, unsigned row)
+{
+    const size_t size = a.get_plane_size(row);
+    return size == b.get_plane_size(row) &&
+           (!size || !std::memcmp(a.get_plane(row), b.get_plane(row), size));
+}
+
+/** Check both ways the NULL plane can interact with an external bitmap.
+    @param source Borrowed nullable vector with plane zero equal to its NULL map.
+    @param expected Independent level 10 encoding of the map, without references.
+*/
+template<class SV>
+void CheckNullReferences(const SV& source,
+                         const typename bm::serializer<typename SV::bvector_type>::buffer& expected)
+{
+    using BV = typename SV::bvector_type;
+    // Unlike the internal plan, this plan gives NULL a later reference.
+    BV donor(*source.get_null_bvector());
+    bm::bv_ref_vector<BV> refs;
+    refs.add_sparse_vector(source);
+    refs.add(&donor, 100);
+    bm::xor_sim_model<BV> model;
+    bm::sparse_vector_serializer<SV> writer;
+    writer.set_compression_level(6);
+    writer.set_null_compression_level(10);
+    writer.set_xor_ref(&refs);
+    writer.compute_sim_model(model, refs, bm::xor_sim_params());
+    assert(!model.four_candidates);
+    writer.set_sim_model(&model);
+    bm::sparse_vector_serial_layout<SV> layout;
+    writer.serialize(source, layout);
+    assert(writer.get_bv_serializer().get_compression_stat()[bm::set_block_ref_eq] == 2);
+    SV restored(bm::use_null);
+    bm::bv_ref_vector<BV> targets;
+    bm::sparse_vector_deserializer<SV> reader;
+    reader.deserialize_structure(restored, layout.data());
+    targets.add_sparse_vector(restored);
+    targets.add(&donor, 100);
+    reader.set_xor_ref(&targets);
+    reader.deserialize(restored, layout.data(), false);
+    Compare(source, restored);
+
+    // A substituted RSC map has independent coordinates. It must use the
+    // NULL preset but stay outside the internal XOR model.
+    using RSC = bm::rsc_sparse_vector<unsigned, SV>;
+    RSC ranks;
+    ranks.push_back(0, 1);
+    ranks.resize(source.size());
+    ranks.sync();
+    bm::sparse_vector_serializer<RSC> rank_writer;
+    rank_writer.set_compression_level(6);
+    rank_writer.set_null_compression_level(10);
+    rank_writer.set_xor_ref(true);
+    std::stringstream stream;
+    bm::streams_encoder out(stream);
+    assert(rank_writer.serialize(ranks, out, &donor) && out.finish());
+    bm::streams_sparse_vector_deserializer<RSC> rank_reader;
+    bm::sparse_vector_deserialization_index<BV> index;
+    assert(rank_reader.construct_deserialization_index(index, stream));
+    const unsigned row = unsigned(ranks.get_bmatrix().get_null_idx());
+    const auto bytes = stream.str();
+    const size_t offset = index.plane_offset(row);
+    assert(offset && index.digest_offset() <= bytes.size());
+    assert(offset + expected.size() == index.digest_offset());
+    assert(!std::memcmp(bytes.data() + offset, expected.data(), expected.size()));
+    stream.seekg(0);
+    RSC decoded;
+    auto restore = [&](BV& bitmap, bm::id64_t, bm::id64_t)
+    {
+        assert(bitmap == donor);
+        bitmap = *ranks.get_null_bvector();
+    };
+    assert(rank_reader.deserialize_with_null(decoded, stream, restore));
+    Compare(ranks, decoded);
+}
+
+/** Verify asymmetric plane routing independently of decoded value equality.
+    @tparam BV Stress driver bitmap type, including its checked allocator.
+    @param pedantic Compare every level pair on this one-block fixture.
+*/
+template<class BV>
+void RunNullLevelFixtures(bool pedantic)
+{
+    using SV = bm::sparse_vector<unsigned, BV>;
+    using Layout = bm::sparse_vector_serial_layout<SV>;
+    using Writer = bm::sparse_vector_serializer<SV>;
+    std::cout << "Sparse asymmetric NULL levels" << std::endl;
+    SV source(bm::use_null);
+    SV dense;
+    // Plane zero matches the presence bitmap. Its periodic pattern separates
+    // the balanced and high presets and gives internal XOR an exact match.
+    for (unsigned i = 0; i < bm::gap_max_bits; ++i)
+    {
+        if (i % 17 < 8)
+        {
+            source.set(i, 1u);
+            dense.set(i, 1u);
+        }
+    } // for i
+    const unsigned row = unsigned(source.get_bmatrix().get_null_idx());
+    Writer writer;
+    Layout mixed;
+    assert(writer.get_null_compression_level() == bm::set_compression_default);
+    for (bool refs : {false, true})
+    {
+        Writer uniform;
+        Layout control[bm::set_compression_max + 1];
+        uniform.set_xor_ref(refs);
+        writer.set_xor_ref(refs);
+        for (unsigned level = 0; level <= bm::set_compression_max; ++level)
+        {
+            uniform.set_compression_level(level);
+            uniform.serialize(source, control[level]);
+        } // for level
+        assert(!SamePlane(control[6], control[10], row));
+        auto check = [&](unsigned level, unsigned null_level)
+        {
+            writer.set_compression_level(level);
+            assert(writer.get_null_compression_level() == level);
+            writer.set_null_compression_level(null_level);
+            writer.serialize(source, mixed);
+            assert(writer.get_compression_level() == level);
+            assert(writer.get_null_compression_level() == null_level);
+            assert(SamePlane(mixed, control[level], 0));
+            assert(SamePlane(mixed, control[null_level], row));
+            if (refs)
+            {
+                const auto* stats = writer.get_bv_serializer().get_compression_stat();
+                assert(stats[bm::set_block_ref_eq]);
+            }
+            if (level == null_level)
+            {
+                assert(mixed.size() == control[level].size());
+                assert(!std::memcmp(mixed.data(), control[level].data(), mixed.size()));
+            }
+            std::stringstream stream;
+            bm::streams_encoder out(stream);
+            assert(writer.serialize(source, out) && out.finish());
+            const auto bytes = stream.str();
+            assert(bytes.size() == mixed.size());
+            assert(!std::memcmp(bytes.data(), mixed.data(), mixed.size()));
+            SV restored(bm::use_null);
+            bm::sparse_vector_deserializer<SV> reader;
+            reader.deserialize(restored, mixed.data());
+            Compare(source, restored);
+        };
+        if (pedantic)
+        {
+            for (unsigned level = 0; level <= bm::set_compression_max; ++level)
+            {
+                for (unsigned n = 0; n <= bm::set_compression_max; ++n)
+                {
+                    check(level, n);
+                } // for n
+            } // for level
+        }
+        else
+        {
+            check(6, 10);
+            check(8, 10);
+            check(6, 9);
+            check(10, 6);
+            check(10, 0);
+            check(0, 10);
+            check(8, 8);
+        }
+    } // for refs
+
+    writer.set_xor_ref(false);
+    writer.set_compression_level(8);
+    writer.set_null_compression_level(10);
+    auto& bv_writer = writer.get_bv_serializer();
+    bv_writer.set_arithmetic_coding(false);
+    bv_writer.set_xor_gather(false);
+    writer.serialize(source, mixed);
+    assert(!bv_writer.get_arithmetic_coding() && !bv_writer.gather_enabled());
+    bm::serializer<BV> independent;
+    typename bm::serializer<BV>::buffer expected;
+    independent.set_compression_level(10);
+    independent.serialize(*source.get_null_bvector(), expected);
+    assert(mixed.get_plane_size(row) == expected.size());
+    assert(!std::memcmp(mixed.get_plane(row), expected.data(), expected.size()));
+    CheckNullReferences(source, expected);
+
+    // Row zero is a value plane even though a non-nullable matrix reports
+    // zero as its NULL index. Attached masks are omitted unless requested.
+    Layout plain;
+    writer.serialize(dense, plain);
+    assert(SamePlane(mixed, plain, 0));
+    SV follower(bm::use_null);
+    follower.resize(source.size());
+    follower.attach_null_bvector(source);
+    writer.serialize(follower, plain);
+    assert(!plain.get_plane(row));
+    writer.set_serialize_external_null(true);
+    writer.serialize(follower, plain);
+    assert(SamePlane(mixed, plain, row));
+    std::cout << "Sparse asymmetric NULL levels OK" << std::endl;
+}
+
 template<class BV> void RunLevelFixtures(bool pedantic)
 {
     std::cout << "Sparse typed level fixtures" << std::endl;
@@ -613,11 +841,13 @@ template<class BV> void RunLevelFixtures(bool pedantic)
     check(u64); check(i64);
     R r; r.load_from(u); check(r);
     RI ri; ri.load_from(si); check(ri);
+    CheckOne(ri, 8, true, true, false, false, 10);
     S strings(bm::use_null);
     strings.set(0, ""); strings.set(65535, "alpha");
     strings.set(65536, "alphabet"); strings.set(131072, "z");
     strings.resize(210000); check(strings);
     strings.remap(); check(strings);
+    CheckOne(strings, 6, false, true, false, false, 9);
     F floats(bm::use_null); RF rsc_floats;
     const uint32_t bits[] = {0, 0x80000000u, 1, 0x007fffffu, 0x00800000u,
         0x3f800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu,
@@ -636,6 +866,8 @@ template<class BV> void RunLevelFixtures(bool pedantic)
         assert(FloatBits(rsc_floats.get(pos)) == bits[i]);
     }
     check(floats); check(rsc_floats);
+    CheckOne(floats, 6, true, true, false, false, 10);
+    CheckOne(rsc_floats, 10, false, true, false, false, 0);
     F no_null;
     for (unsigned i = 0; i < 100; ++i) no_null.push_back(float(int(i)-50)*0.125f);
     check(no_null);

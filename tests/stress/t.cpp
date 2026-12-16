@@ -58608,6 +58608,7 @@ return 0;
     if (is_sv_ser || is_ser || is_allsvser || is_all)
     {
         sparse_serial_test::RunLevelFixtures<bvect>(is_pedantic);
+        sparse_serial_test::RunNullLevelFixtures<bvect>(is_pedantic);
         sparse_serial_test::RunOpcodeFixtures<bvect>();
         sparse_serial_test::RunSuperblockFixtures<bvect>();
         serial_transform_test::TestSparseVectorOpcodeIndexGather();

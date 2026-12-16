@@ -119,6 +119,7 @@ public:
 
     /** Select one preset for sign, exponent and mantissa serialization.
         @param level Bvector compression level (0 through 10).
+        Valid levels also reset the NULL override.
         Invalid levels leave all component presets unchanged.
     */
     void set_compression_level(unsigned level) BMNOEXCEPT
@@ -131,6 +132,18 @@ public:
     /// Return the shared component compression preset.
     unsigned get_compression_level() const BMNOEXCEPT
         { return signSerializer_.get_compression_level(); }
+
+    /** Select the preset for the shared NULL bitmap of nullable floats.
+        @param level Bvector compression level (0 through 10). Invalid levels
+            leave both sparse components unchanged.
+        The sign vector and the exponent and mantissa values keep their level.
+        @sa set_compression_level
+    */
+    void set_null_compression_level(unsigned level) BMNOEXCEPT;
+
+    /// Return the effective NULL level of the exponent and mantissa components.
+    unsigned get_null_compression_level() const BMNOEXCEPT
+        { return exponentSerializer_.get_null_compression_level(); }
 
     /**
         Add skip-markers for faster range deserialization
@@ -580,6 +593,13 @@ void sparse_vector_float_serial_layout<SV>::freemem() BMNOEXCEPT
 
 //---------------------------------------------------------------------
 //sparse_vec_float_serializer methods
+
+template<class SV>
+void sparse_vector_float_serializer<SV>::set_null_compression_level(unsigned level) BMNOEXCEPT
+{
+    exponentSerializer_.set_null_compression_level(level);
+    mantissaSerializer_.set_null_compression_level(level);
+}
 
 template<class SV>
 void sparse_vector_float_serializer<SV>::set_bookmarks(bool enable, unsigned bm_interval) BMNOEXCEPT
