@@ -202,7 +202,7 @@ public:
     }
 
     /** Enable opcode 107 (bm::set_block_bit_0runs_arithmetic) for 0runs winners at levels 7 and higher.
-        Opcode 110 (bm::set_block_gap_arithmetic) competes at L7 through L10.
+        Opcode 110 (bm::set_block_gap_arithmetic) competes at Level-7 through Level-10.
         L7 requires 606 GAP words and 24 bytes saved. L8/L9/L10 require 606/234/234
         GAP words and a strictly smaller complete record.
         The level-7 and level-8 presets select pooled nibbles.
@@ -212,6 +212,7 @@ public:
         Apply after set_compression_level(), which installs the level default.
     */
     void set_arithmetic_coding(bool enabled) BMNOEXCEPT { arithmetic_enabled_ = enabled; }
+
     /// Return the configured arithmetic option.
     bool get_arithmetic_coding() const BMNOEXCEPT { return arithmetic_enabled_; }
 
@@ -229,6 +230,7 @@ public:
             mode == bm::arithmetic_coding_mode::all);
         arithmetic_coding_mode_ = mode;
     }
+
     /// Return the eligible arithmetic alphabets configured for selection.
     bm::arithmetic_coding_mode get_arithmetic_coding_mode() const BMNOEXCEPT
         { return arithmetic_coding_mode_; }
@@ -243,6 +245,7 @@ public:
     /// Large-count/inverse groups, enabled by presets 8..10. Ordinary routing
     /// is used with bookmarks, reference XOR or destructive serialization.
     void set_sblock_large_options(bool enabled) BMNOEXCEPT { sblock_large_enabled_=enabled; }
+
     void set_sblock_large_inverse_limit(unsigned limit)
     { bm::serialization_require(limit<bm::set_sub_total_bits/2);sblock_large_inverse_limit_=limit; }
     void set_sblock_adaptive_options(bool enabled) BMNOEXCEPT
@@ -250,6 +253,7 @@ public:
     /// Exactly score both opcode-65 layouts; ties keep the heuristic.
     void set_block_endpoint_selection(bool enabled) BMNOEXCEPT
         { block_endpoint_selection_ = enabled; }
+
     /// Reuse original-polarity whole-block BWT for 72/96 selection.
     /// Requires whole-block composed selection; the caller retains its policy.
     void set_bwt_shared_options(bool enabled=true) BMNOEXCEPT
@@ -269,13 +273,16 @@ public:
         wave_score_observer_ = observer;
         wave_score_context_ = context;
     }
+
     /** @brief Override the wave-superblock selection preset.
         Opcode 108 (bm::set_sblock_bienc_wave_runs) uses a flat wave map;
         opcode 109 (bm::set_sblock_bienc_wave_hierarchical) uses a hierarchy.
         @param mode 0=108 only, 1=exact 108/109, 2=109 only,
         3=occupied-block gate, 4=source-metadata tree.
     */
-    void set_sblock_wave_experiment(unsigned mode) { bm::serialization_require(mode<=4); wave_experiment_=mode; }
+    void set_sblock_wave_experiment(unsigned mode)
+        { bm::serialization_require(mode<=4); wave_experiment_=mode; }
+
     /// Enable wave-superblock candidates and compare them with the ordinary record.
     void set_sblock_wave_options(bool enabled) BMNOEXCEPT
         { sblock_wave_enabled_ = enabled; }
@@ -702,7 +709,7 @@ protected:
     void encode_gap_xor_block(const bm::gap_word_t* gap_block, bm::encoder& enc);
     /// Encode blk at nb using sub_stat into enc. try_gap also compares the GAP
     /// representation of BIT residuals. defer_transforms leaves the ordinary
-    /// record in enc for L10 GAP trials. Return a zero/full sentinel or zero.
+    /// record in enc for level 10 GAP trials. Return a zero/full sentinel or zero.
     unsigned char encode_native_block(const bm::word_t* blk,
         const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc,
         bool try_gap, bool defer_transforms = false);
@@ -720,13 +727,14 @@ protected:
     };
 
     /** Compare opcode 110 (bm::set_block_gap_arithmetic) with a GAP record.
+        Level 10 also scores the original chain when cleanup produced exceptions.
+
         @param blk Original or residual block, before GAP cleanup.
         @param enc Writable record channel.
         @param begin Incumbent opcode position, borrowed until replacement.
         @param before Compression counters before this record.
         @param shared_meta_bits Following shared metadata extent, or ~0u.
         @param alternate Optional alternate layout, with its own gain cutoff.
-        L10 also scores the original chain when cleanup produced exceptions.
     */
     void try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
         unsigned char* begin, const size_type* before, unsigned shared_meta_bits,
@@ -1006,7 +1014,7 @@ protected:
         @param sub_stat Input block survey.
         @param nb Block index.
         @param enc Pending output channel, before any flush.
-        @param prepared Optional start of a completed L10 baseline in enc.
+        @param prepared Optional start of a completed level-10 baseline in enc.
         @param prior Counters before that baseline, required with prepared.
         @param shared_meta_bits Following shared bits or ~0u for standalone.
         @param alternate Optional independent layout for shared XOR coordinates.
