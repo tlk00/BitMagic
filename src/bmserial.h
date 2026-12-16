@@ -172,11 +172,10 @@ public:
         7 | Endpoint/correction selection and four-reference XOR with H64, polarity and shared metadata; nibble arithmetic fallbacks for raw and 0runs blocks.
         8 | Level 7 plus parallel-wave gather XOR, adaptive nibble arithmetic, GAP-XOR and adaptive superblocks.
         9 | Level 8 plus byte/nibble arithmetic competition and shared whole-block BWT and retained chain competition; minimum BWT saving 16 bytes.
-        10 | Same candidates as 9; accept any positive BWT saving (one byte).
+        10 | Compare original and cleaned GAP arithmetic before BWT. Accept any positive BWT saving (one byte).
 
-        Savings include complete record framing, metadata and padding. BWT is
-        compared within the native candidate policy; arithmetic subsequently
-        competes against that winner. Ties favor the existing encoding.
+        Savings include complete record framing, metadata and padding. Whole
+        BIT arithmetic competes after BWT. Ties favor the existing encoding.
         Chains are part of the BWT selection at levels 9 and 10.
         Levels 7-10 may emit formats unsupported by older library readers.
         Higher levels increase search effort; decoding time is data dependent.
@@ -701,10 +700,12 @@ protected:
     /*! Encode GAP block */
     void encode_gap_block(const bm::gap_word_t* gap_block, bm::encoder& enc);
     void encode_gap_xor_block(const bm::gap_word_t* gap_block, bm::encoder& enc);
-    /// Apply block transforms; try_gap also scores BIT-to-GAP for both sides
-    /// of a reference-XOR comparison, whose residual has no stored GAP form.
+    /// Encode blk at nb using sub_stat into enc. try_gap also compares the GAP
+    /// representation of BIT residuals. defer_transforms leaves the ordinary
+    /// record in enc for L10 GAP trials. Return a zero/full sentinel or zero.
     unsigned char encode_native_block(const bm::word_t* blk,
-        const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc, bool try_gap);
+        const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc,
+        bool try_gap, bool defer_transforms = false);
 
     /** @internal Alternate metadata layout for the same residual candidates.
         @ingroup bvserial
@@ -718,14 +719,14 @@ protected:
         size_type stats[256]; ///< Incumbent compression counters.
     };
 
-    /** Compare opcode 110 with the completed native/arithmetic incumbent.
+    /** Compare opcode 110 (bm::set_block_gap_arithmetic) with a GAP record.
         @param blk Original or residual block, before GAP cleanup.
         @param enc Writable record channel.
         @param begin Incumbent opcode position, borrowed until replacement.
         @param before Compression counters before this record.
         @param shared_meta_bits Following shared metadata extent, or ~0u.
         @param alternate Optional alternate layout, with its own gain cutoff.
-        Levels 7 through 9 compare complete records including all overhead.
+        L10 also scores the original chain when cleanup produced exceptions.
     */
     void try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
         unsigned char* begin, const size_type* before, unsigned shared_meta_bits,
@@ -999,9 +1000,23 @@ protected:
                          native_block_record* baseline_out = nullptr,
                          const native_block_record* baseline = nullptr);
 
+    /** Compare periodic and BWT candidates for BIT block blk at nb using
+        sub_stat. Replace the pending record in enc only on improvement.
+        @param blk Borrowed source block, unchanged by candidate trials.
+        @param sub_stat Input block survey.
+        @param nb Block index.
+        @param enc Pending output channel, before any flush.
+        @param prepared Optional start of a completed L10 baseline in enc.
+        @param prior Counters before that baseline, required with prepared.
+        @param shared_meta_bits Following shared bits or ~0u for standalone.
+        @param alternate Optional independent layout for shared XOR coordinates.
+        @return Zero for a record or the caller-owned zero/full sentinel.
+    */
     unsigned char encode_selection_block(const bm::word_t* blk,
                          const bm::bv_sub_survey& sub_stat, block_idx_type nb,
-                         bm::encoder& enc);
+                         bm::encoder& enc, unsigned char* prepared = nullptr,
+                         const size_type* prior = nullptr, unsigned shared_meta_bits = ~0u,
+                         residual_layout* alternate = nullptr);
     size_t encode_bwt_shared_candidate(const bm::word_t* transformed, unsigned short primary,
                          bm::encoder& enc, size_t comparison_size, size_t nonbwt_size);
     /// Determine best representation for a bit-block
@@ -6495,13 +6510,15 @@ unsigned char serializer<BV>::encode_bwt_block(const bm::word_t* blk,
 template<class BV>
 unsigned char serializer<BV>::encode_selection_block(
     const bm::word_t* blk, const bm::bv_sub_survey& sub_stat,
-    block_idx_type nb, bm::encoder& enc)
+    block_idx_type nb, bm::encoder& enc, unsigned char* prepared,
+    const size_type* prior, unsigned shared_meta_bits, residual_layout* alternate)
 {
     BM_ASSERT(!BM_IS_GAP(blk));
+    BM_ASSERT(!prepared || prior);
     const bm::id64_t transforms_before = bwt_full_transforms_;
-    const auto begin = enc.get_pos();
+    const auto begin = prepared ? prepared : enc.get_pos();
     size_type before[256], periodic_counters[256];
-    ::memcpy(before, compression_stat_, sizeof(before));
+    ::memcpy(before, prepared ? prior : compression_stat_, sizeof(before));
 #if BM_SERIALIZATION_DIAGNOSTICS
     typedef std::chrono::steady_clock clock_type;
     auto start = clock_type::now();
@@ -6514,7 +6531,19 @@ unsigned char serializer<BV>::encode_selection_block(
     }
     native_block_record baseline = {};
     baseline.data = selection_native_buffer_.data();
-    unsigned char type = encode_periodic_block(blk, sub_stat, nb, enc, nullptr, &baseline);
+    if (prepared)
+    {
+        // Freeze the original block's winner before any transform reuses enc.
+        baseline.size = size_t(enc.get_pos() - begin);
+        BM_ASSERT(baseline.size && baseline.size <= native_capacity);
+        baseline.padding = enc.retained_padding();
+        ::memcpy(baseline.data, begin, baseline.size);
+        ::memcpy(baseline.stats, compression_stat_, sizeof(baseline.stats));
+        enc.set_pos(begin);
+        ::memcpy(compression_stat_, before, sizeof(before));
+    }
+    unsigned char type = encode_periodic_block(blk, sub_stat, nb, enc, nullptr,
+        prepared ? nullptr : &baseline, prepared ? &baseline : nullptr);
 #if BM_SERIALIZATION_DIAGNOSTICS
     selection_stats_.periodic_ns += bm::id64_t(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -6743,6 +6772,21 @@ unsigned char serializer<BV>::encode_selection_block(
             ++compression_stat_[*begin];
         }
         bm::serialization_require(bwt_full_transforms_ - transforms_before == 1);
+    }
+    if (prepared && shared_meta_bits != ~0u && b.kind &&
+        arithmetic_record_size(baseline.data, baseline.size, baseline.padding, shared_meta_bits) <=
+        arithmetic_record_size(begin, b.selected, enc.retained_padding(), shared_meta_bits))
+    {
+        // Reference coordinates can consume the last word's unused bits.
+        // A transform rejected here can still win with other metadata.
+        score_residual_layout(alternate, begin, b.selected,
+                              enc.retained_padding(), compression_stat_);
+        enc.set_pos(begin);
+        enc.memcpy(baseline.data, baseline.size);
+        enc.retain_padding(baseline.padding);
+        ::memcpy(compression_stat_, baseline.stats, sizeof(baseline.stats));
+        b.selected = b.baseline;
+        b.kind = 0;
     }
     ++selection_stats_.chosen[b.kind];
     selection_stats_.baseline_bytes += b.baseline;
@@ -7040,10 +7084,21 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
     size_type before[256];
     ::memcpy(before, compression_stat_, sizeof(before));
     const auto begin = enc.get_pos();
-    const unsigned char type = encode_native_block(blk, sub_stat, nb, enc, try_gap);
+    const bool gap_first = compression_level_ == 10 && selection_enabled_;
+    const unsigned char type = encode_native_block(blk, sub_stat, nb, enc, try_gap, gap_first);
     if (type)
     {
         return type;
+    }
+    if (gap_first)
+    {
+        // Only the source block gets these trials. Transformed payloads and
+        // periodic residuals still use encode_block() without recursion.
+        score_residual_layout(alternate, begin, size_t(enc.get_pos() - begin),
+                              enc.retained_padding(), compression_stat_);
+        try_gap_arithmetic(blk, enc, begin, before, shared_meta_bits, alternate);
+        encode_selection_block(blk, sub_stat, nb, enc, begin, before,
+                               shared_meta_bits, alternate);
     }
     if (arithmetic_candidate_.size() < 32768)
     {
@@ -7162,7 +7217,10 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
     {
         try_block_arithmetic(blk, nb, enc, begin, best_size, before, shared_meta_bits, alternate);
     }
-    try_gap_arithmetic(blk, enc, begin, before, shared_meta_bits, alternate);
+    if (!gap_first)
+    {
+        try_gap_arithmetic(blk, enc, begin, before, shared_meta_bits, alternate);
+    }
     return 0;
 }
 
@@ -7248,19 +7306,34 @@ void serializer<BV>::try_block_arithmetic(const bm::word_t* blk, block_idx_type 
 
 template<class BV>
 unsigned char serializer<BV>::encode_native_block(const bm::word_t* blk,
-    const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc, bool try_gap)
+    const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc,
+    bool try_gap, bool defer_transforms)
 {
     const auto begin = enc.get_pos();
     size_type before[256];
     if (try_gap && gap_xor_enabled_ && !BM_IS_GAP(blk))
         ::memcpy(before, compression_stat_, sizeof(before));
-    const unsigned char type = !BM_IS_GAP(blk) && selection_enabled_
-        ? encode_selection_block(blk, sub_stat, nb, enc)
-        : !BM_IS_GAP(blk) && periodic_enabled_
-        ? encode_periodic_block(blk, sub_stat, nb, enc)
-        : !BM_IS_GAP(blk) && bwt_enabled_
-            ? encode_bwt_block(blk, sub_stat, nb, enc)
-            : encode_block(blk, sub_stat, nb, enc);
+    unsigned char type;
+    if (defer_transforms || BM_IS_GAP(blk))
+    {
+        type = encode_block(blk, sub_stat, nb, enc);
+    }
+    else if (selection_enabled_)
+    {
+        type = encode_selection_block(blk, sub_stat, nb, enc);
+    }
+    else if (periodic_enabled_)
+    {
+        type = encode_periodic_block(blk, sub_stat, nb, enc);
+    }
+    else if (bwt_enabled_)
+    {
+        type = encode_bwt_block(blk, sub_stat, nb, enc);
+    }
+    else
+    {
+        type = encode_block(blk, sub_stat, nb, enc);
+    }
     
     if (type || BM_IS_GAP(blk) || !gap_xor_enabled_ || !try_gap)
         return type;
@@ -9786,32 +9859,28 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
     {
         return;
     }
-    unsigned original_words = BM_IS_GAP(blk) ? bm::gap_length(BMGAP_PTR(blk)) : 0;
-    if (BM_IS_GAP(blk) && original_words < gate)
+    // Keep the source chain separate from the parsed base. The latter can
+    // omit short runs represented by either set/clear or XOR exceptions.
+    const bm::gap_word_t* original = BMGAP_PTR(blk);
+    if (!BM_IS_GAP(blk))
+    {
+        if (!bm::bit_to_gap(block_positions_.data(), blk, 8192))
+        {
+            return;
+        }
+        original = block_positions_.data();
+    }
+    const unsigned original_words = bm::gap_length(original);
+    if (original_words < gate)
     {
         return;
     }
     auto& ws = gap_arithmetic_workspace_;
     ws.init();
-    if (!BM_IS_GAP(blk))
-    {
-        if (!bm::bit_to_gap(ws.base.data(), blk, 8192) || bm::gap_length(ws.base.data()) < gate)
-        {
-            return;
-        }
-        original_words = bm::gap_length(ws.base.data());
-    }
     const size_t original_size = size_t(enc.get_pos() - begin);
     if (!parse_gap_arithmetic(begin, original_size))
     {
         return;
-    }
-    if (!ws.correction0 && !ws.correction1 && (ws.base[0] >> 3) >= 4)
-    {
-        bm::gap_word_t c0 = 0, c1 = 0;
-        bm::gap_calc_mins(ws.base.data(), c0, c1);
-        ws.correction0 = c0 ? c0 - 1u : 0;
-        ws.correction1 = c1 ? c1 - 1u : 0;
     }
     const size_t original_score = arithmetic_record_size(begin, original_size,
                                     enc.retained_padding(), shared_meta_bits);
@@ -9821,38 +9890,57 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
     size_type stats[256];
     ::memcpy(stats, before, sizeof(stats));
     ++stats[bm::set_block_gap_arithmetic];
-    for (unsigned reduced = 0; reduced < 2; ++reduced)
+    // Score both minimum-correction modes without changing the borrowed
+    // exception bits in the pending record. Commit only the final winner.
+    auto score_chain = [&](const bm::gap_word_t* gap, unsigned correction0,
+                           unsigned correction1, bm::gap_arithmetic_bits inner,
+                           bm::gap_arithmetic_bits outer)
     {
-        if (reduced && !(ws.correction0 || ws.correction1))
+        if (!correction0 && !correction1 && (gap[0] >> 3) >= 4)
         {
-            continue;
+            bm::gap_word_t c0 = 0, c1 = 0;
+            bm::gap_calc_mins(gap, c0, c1);
+            correction0 = c0 ? c0 - 1u : 0;
+            correction1 = c1 ? c1 - 1u : 0;
         }
-        bm::encoder candidate(ws.trial.data(), ws.trial.size());
-        candidate.put_8(bm::set_block_gap_arithmetic);
-        bm::gap_arithmetic_encoder::encode(candidate, ws.base.data(),
-            reduced ? ws.correction0 : 0, reduced ? ws.correction1 : 0, ws.inner, ws.outer);
-        const size_t score = arithmetic_record_size(ws.trial.data(), candidate.size(),
-                                                   candidate.retained_padding(), shared_meta_bits);
-        if (score < best_score && bm::gap_arithmetic_policy::accepts(
-                compression_level_, original_words, original_score, score))
+        for (unsigned reduced = 0; reduced < 2; ++reduced)
         {
-            best_score = score;
-            best_size = candidate.size();
-            best_padding = candidate.retained_padding();
-            ::memcpy(ws.best.data(), ws.trial.data(), best_size);
-        }
-        if (alternate)
-        {
-            const size_t score_alt = arithmetic_record_size(ws.trial.data(), candidate.size(),
-                candidate.retained_padding(), alternate->metadata_bits);
-            if (bm::gap_arithmetic_policy::accepts(
-                    compression_level_, original_words, alternate_score, score_alt))
+            if (reduced && !(correction0 || correction1))
             {
-                score_residual_layout(alternate, ws.trial.data(), candidate.size(),
-                                      candidate.retained_padding(), stats);
+                continue;
             }
-        }
-    } // for reduced
+            bm::encoder candidate(ws.trial.data(), ws.trial.size());
+            candidate.put_8(bm::set_block_gap_arithmetic);
+            bm::gap_arithmetic_encoder::encode(candidate, gap,
+                reduced ? correction0 : 0, reduced ? correction1 : 0, inner, outer);
+            const size_t score = arithmetic_record_size(ws.trial.data(), candidate.size(),
+                                                       candidate.retained_padding(), shared_meta_bits);
+            if (score < best_score && bm::gap_arithmetic_policy::accepts(
+                    compression_level_, original_words, original_score, score))
+            {
+                best_score = score;
+                best_size = candidate.size();
+                best_padding = candidate.retained_padding();
+                ::memcpy(ws.best.data(), ws.trial.data(), best_size);
+            }
+            if (alternate)
+            {
+                const size_t score_alt = arithmetic_record_size(ws.trial.data(), candidate.size(),
+                    candidate.retained_padding(), alternate->metadata_bits);
+                if (bm::gap_arithmetic_policy::accepts(
+                        compression_level_, original_words, alternate_score, score_alt))
+                {
+                    score_residual_layout(alternate, ws.trial.data(), candidate.size(),
+                                          candidate.retained_padding(), stats);
+                }
+            }
+        } // for reduced
+    };
+    score_chain(ws.base.data(), ws.correction0, ws.correction1, ws.inner, ws.outer);
+    if (compression_level_ == 10 && (ws.inner.count || ws.outer.count))
+    {
+        score_chain(original, 0, 0, {}, {});
+    }
     if (best_size)
     {
         enc.set_pos(begin);

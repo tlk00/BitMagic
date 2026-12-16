@@ -205,6 +205,7 @@ bool is_fast = false;
 #include "../common/sparse_serial_levels_tests.h"
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
+#include "../common/gap_arithmetic_selection_tests.h"
 #include "../common/file_readback.h"
 
 template<class T> T* pool_allocate(T** pool, int& i, size_t n)
@@ -28233,6 +28234,7 @@ int main(int argc, char *argv[])
 
     if (is_all || is_bvser || is_bvbasic)
     {
+        gap_arithmetic_test::TestGapBeforeBWT();
         serialization_allocator_test::Run();
         CheckAllocLeaks(false);
 

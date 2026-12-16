@@ -29,7 +29,16 @@ does not mean that all data is converted to BWT or to any other one format.
 | **7** | Adds BIT-array endpoint and superblock correction selectors; existing formats unchanged. | Same transform family as 6. | Adds complete-record endpoint and correction selection. |
 | **8** | Adds GAP-XOR-BIC and adaptive, fixed/adaptive-wave, large-count, and inverse superblocks. | GAP cleanup/XOR exceptions; adaptive or wave corrections → BIC. | Adds size-based competition between eligible block/superblock formats. |
 | **9** | Adds whole-block bitwise BWT and retained chain candidates; competing payload layouts share one BWT. | Adds BWT and chain pipelines, including chains after BWT. | Per-block selection: BWT must save **≥16 bytes** compared with the best non-BWT encoding of the **same 65,536-bit block**, including all record metadata and padding. |
-| **10** | Same candidate family as 9. | Same pipelines as 9. | Same per-block selection, with a **≥1-byte** minimum BWT saving. |
+| **10** | Adds original-run GAP arithmetic alongside the cleaned GAP candidate. | Eligible GAP arithmetic records compete before periodic and BWT trials. | BWT must save **≥1 byte** against the best non-BWT record. |
+
+At L10 the serializer scores GAP arithmetic on the original source before
+periodic and binary BWT selection. If the ordinary GAP encoding extracted
+exceptions, the serializer compares the cleaned runs plus their exception
+lists with the original runs without those lists. Identical chains need only
+one trial. The smallest complete record becomes the baseline for the transform
+search. Ties keep the incumbent. Transformed payloads and periodic residuals
+do not repeat these arithmetic trials. L7–L9 retain their previous order and
+only try GAP arithmetic when the incumbent is an eligible GAP record.
 
 Selection operates on individual blocks or eligible superblocks, depending on
 the codec. The BWT saving threshold applies to one regular block—not to a
