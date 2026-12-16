@@ -56,7 +56,22 @@ int main()
             // Preserve the native explicit-policy comparison. Opcode 106 has
             // separate preset/override and wire coverage in serial_arithmetic.
             preset.set_arithmetic_coding(false);
-            auto bytes=encode(preset,bv); same(bytes,encode(manual,bv));
+            auto bytes = encode(preset, bv);
+            auto explicit_bytes = encode(manual, bv);
+            // The explicit policy starts at L6. Opcode 111
+            // (bm::set_sblock_bienc_selective) is gated on L8 or higher.
+            // Verify its gain and compare the shared options byte for byte.
+            const auto* stats = preset.get_compression_stat();
+            if (stats[bm::set_sblock_bienc_selective])
+            {
+                assert(level >= 8 && bytes.size() < explicit_bytes.size());
+                preset.set_sblock_selective_options(false);
+                same(encode(preset, bv), explicit_bytes);
+            }
+            else
+            {
+                same(bytes, explicit_bytes);
+            }
             if (level>6) assert(bytes.size()<=previous);
             previous=bytes.size();
             preset.set_compression_level(10);

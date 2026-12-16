@@ -199,6 +199,7 @@ struct bv_sub_survey
     bm::gap_word_t empty_blocks;      ///< how many empty
     bm::gap_word_t full_blocks;       ///< how many FULL blocks
     size_t bv_count;                  ///< popcount
+    unsigned effective_blocks;        ///< Occupied non-FULL blocks in the sparse survey.
     size_t gap_len_sum;               ///< total length of all GAPs
 
     unsigned bc_arr[bm::set_sub_array_size];
@@ -210,6 +211,7 @@ struct bv_sub_survey
         bv_ptr = bv; top_level_idx = i;
         bit_blocks = gap_blocks = empty_blocks = full_blocks = 0;
         bv_count = gap_len_sum = 0;
+        effective_blocks = 0;
     }
 
     /// true if sub contains multiple gap blocks and nothing else

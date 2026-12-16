@@ -73,8 +73,13 @@ int main()
     for (unsigned code : released_opcodes) used[code] = true;
     for (unsigned code : bm::serialization_new_opcodes) { assert(!used[code]); used[code] = true; }
     for (unsigned code : {70u,71u,73u,75u,82u,83u,86u,87u,88u,89u,91u,93u,95u}) assert(!used[code]);
+    static_assert(bm::set_block_gap_arithmetic == 110 &&
+                  bm::set_sblock_bienc_selective == 111,
+                  "Unexpected GAP or selective superblock opcode");
     for (unsigned code = 104; code < 128; ++code)
-        if (code != 106 && code != 107 && code != 108 && code != 109) assert(!used[code]);
+    {
+        assert(used[code] == (code >= 106 && code <= 111));
+    } // for code
     unsigned vacant = 0; for (bool occupied : used) vacant += !occupied;
     assert(vacant + 70 + sizeof(bm::serialization_new_opcodes) == 128);
     std::cout << "Opcode registry: 70 released IDs unchanged, " << sizeof(bm::serialization_new_opcodes) << " retained IDs unique, " << vacant << " vacant PASS\n";

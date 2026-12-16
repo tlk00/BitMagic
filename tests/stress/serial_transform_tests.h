@@ -985,6 +985,11 @@ static void TestSuperblockEndIndexGather()
         source.optimize();
         bm::serializer<BV> writer;
         writer.set_compression_level(kind ? 10 : 6);
+        // Exercise the original FULL-map route even when the polarity map wins.
+        if (kind == 5)
+        {
+            writer.set_sblock_selective_options(false);
+        }
         if (kind < 4) writer.set_sblock_large_options(false);
         if (kind == 1 || kind == 2) {
             writer.set_sblock_wave_options(kind == 1);

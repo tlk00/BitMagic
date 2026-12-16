@@ -377,6 +377,7 @@ inline const char* serialization_opcode_name(unsigned code)
     case bm::set_sblock_bienc_wave_hierarchical: return "set_sblock_bienc_wave_hierarchical";
     case bm::set_sblock_bienc_wave_runs: return "set_sblock_bienc_wave_runs";
     case bm::set_sblock_bienc_large: return "set_sblock_bienc_large";
+    case bm::set_sblock_bienc_selective: return "set_sblock_bienc_selective";
     default: return "unlabelled_opcode";
     }
 }
@@ -392,7 +393,8 @@ inline const char* serialization_opcode_group(unsigned code)
         return "BIT transforms";
     if (code == bm::set_sblock_bienc || code == bm::set_sblock_bienc_v3 ||
         code == bm::set_sblock_bienc_gaps_v3 || code == bm::set_sblock_bienc_adaptive ||
-        code == bm::set_sblock_bienc_wave_hierarchical || code == bm::set_sblock_bienc_wave_runs || code == bm::set_sblock_bienc_large)
+        code == bm::set_sblock_bienc_wave_hierarchical || code == bm::set_sblock_bienc_wave_runs ||
+        code == bm::set_sblock_bienc_large || code == bm::set_sblock_bienc_selective)
         return "superblocks";
     if (code == bm::set_block_end || code == bm::set_block_azero ||
         (code >= bm::set_nb_bookmark16 && code <= bm::set_nb_sync_mark64))

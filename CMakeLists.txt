@@ -78,7 +78,6 @@ set(BM_HEADERS ${PROJECT_SOURCE_DIR}/src/bm.h
                ${PROJECT_SOURCE_DIR}/src/bmgaproute.h
                ${PROJECT_SOURCE_DIR}/src/bmgapxor.h
                ${PROJECT_SOURCE_DIR}/src/bmperiodic.h
-               ${PROJECT_SOURCE_DIR}/src/bmsblocklarge.h
                ${PROJECT_SOURCE_DIR}/src/bmsblockwave.h
                ${PROJECT_SOURCE_DIR}/src/bmsblockhier.h
                ${PROJECT_SOURCE_DIR}/src/bmserial_profile.h

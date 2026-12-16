@@ -32,6 +32,9 @@ static bool check_full_case(unsigned residual_count, bool two_full)
 
     serializer_type candidate;
     candidate.set_compression_level(8);
+    // Isolate opcode 109 (bm::set_sblock_bienc_wave_hierarchical) from
+    // opcode 111 (bm::set_sblock_bienc_selective) on this periodic fixture.
+    candidate.set_sblock_selective_options(false);
     serializer_type::buffer full_blob;
     candidate.serialize(source, full_blob);
 

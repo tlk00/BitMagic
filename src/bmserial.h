@@ -61,7 +61,6 @@ For more information please visit:  http://bitmagic.io
 #include "bmgapxor.h"
 #include "bmsblockwave.h"
 #include "bmsblockhier.h"
-#include "bmsblocklarge.h"
 #include "bmadaptivedelta.h"
 #include <cmath>
 
@@ -170,13 +169,19 @@ public:
         5 | Binary interpolative coding (BIC), light settings.
         6 | Balanced BIC settings; released wire formats only.
         7 | Endpoint/correction selection and four-reference XOR with H64, polarity and shared metadata; nibble arithmetic fallbacks for raw and 0runs blocks.
-        8 | Level 7 plus parallel-wave gather XOR, adaptive nibble arithmetic, GAP-XOR and adaptive superblocks.
+        8 | Level 7 plus parallel-wave gather XOR, adaptive nibble arithmetic, GAP-XOR, adaptive superblocks and per-block polarity.
         9 | Level 8 plus byte/nibble arithmetic competition and shared whole-block BWT and retained chain competition; minimum BWT saving 16 bytes.
         10 | Compare original and cleaned GAP arithmetic before BWT. Accept any positive BWT saving (one byte).
 
         Savings include complete record framing, metadata and padding. Whole
         BIT arithmetic competes after BWT. Ties favor the existing encoding.
         Chains are part of the BWT selection at levels 9 and 10.
+        Levels 5-7 skip sparse grouping at 40% occupancy of nonempty blocks.
+        Levels 5-10 keep a sparse record only when it is smaller than the
+        plain BIT records for the occupied blocks, including opcode bytes.
+        Without bookmarks, reference XOR or destructive serialization,
+        levels 8-10 also try opcode 111 (bm::set_sblock_bienc_selective) for groups with
+        dense blocks and up to 196607 exceptions across both polarities.
         Levels 7-10 may emit formats unsupported by older library readers.
         Higher levels increase search effort; decoding time is data dependent.
 
@@ -242,9 +247,16 @@ public:
 
     void set_sblock_correction_selection(bool enabled) BMNOEXCEPT
         { sblock_correction_selection_ = enabled; }
-    /// Large-count/inverse groups, enabled by presets 8..10. Ordinary routing
+    /// Large-count and selective inverse groups, enabled by presets 8..10. Ordinary routing
     /// is used with bookmarks, reference XOR or destructive serialization.
     void set_sblock_large_options(bool enabled) BMNOEXCEPT { sblock_large_enabled_=enabled; }
+
+    /** Enable or suppress opcode 111 (bm::set_sblock_bienc_selective).
+        @param enabled Allow the extra candidate in large-group selection at
+        levels 8..10. Setting the compression level restores the preset.
+    */
+    void set_sblock_selective_options(bool enabled) BMNOEXCEPT
+    { sblock_selective_enabled_ = enabled; }
 
     void set_sblock_large_inverse_limit(unsigned limit)
     { bm::serialization_require(limit<bm::set_sub_total_bits/2);sblock_large_inverse_limit_=limit; }
@@ -1093,6 +1105,7 @@ private:
     /// Lazily construct and return exclusive large-superblock selection scratch.
     bm::large_sblock_workspace<BV>& large_sblock_scratch();
     bool sblock_large_enabled_ = false;
+    bool sblock_selective_enabled_ = false; ///< Consider per-block polarities in post-selection.
     unsigned sblock_large_inverse_limit_ = 196607;
     void select_large_sblocks(const BV& bv, buffer& baseline, buffer& selected);
     bool block_endpoint_selection_ = false;
@@ -1249,6 +1262,500 @@ private:
 
 };
 
+// -----------------------------------------------------------------------------
+// Begin internal superblock BIC codecs
+//
+// Opcode 98 (bm::set_sblock_bienc_large) encodes set positions or holes.
+// Opcode 111 (bm::set_sblock_bienc_selective) prefixes a literal-count list
+// of exceptions with a per-block polarity map. The serializer selects the
+// record and the deserializer applies its polarity when merging the result.
+// -----------------------------------------------------------------------------
+
+/** @brief Polarity of each of the 256 blocks in opcode 111
+    (bm::set_sblock_bienc_selective). Set bits select lists of holes.
+    @internal @ingroup bvserial
+    The descriptor stores an index count (0..31), raw bitmap (32), or four
+    H64 words (33). Bit 7 complements the transmitted map and bit 6 is reserved.
+    The map is byte-aligned and independent of the following BIC accumulator.
+*/
+struct sblock_polarity_map
+{
+    bm::id64_t words[4] = {}; ///< Low word and low bit first.
+
+    /// Reset all blocks to positive polarity.
+    void init() BMNOEXCEPT { ::memset(words, 0, sizeof(words)); }
+
+    /// Mark block @p j (0..255) as inverted.
+    void set(unsigned j) BMNOEXCEPT { words[j >> 6] |= bm::id64_t(1) << (j & 63); }
+
+    /// Return true for an inverted block @p j (0..255).
+    bool test(unsigned j) const BMNOEXCEPT
+    { return bool((words[j >> 6] >> (j & 63)) & 1); }
+
+    /// Return the number of inverted blocks.
+    unsigned count() const BMNOEXCEPT;
+
+    /** Select the shortest map, preferring raw, then indexes on ties.
+        @param bytes Receives the exact byte count including the descriptor.
+        @return Descriptor for the selected layout.
+    */
+    unsigned descriptor(unsigned& bytes) const BMNOEXCEPT;
+
+    /// Append the descriptor and selected map to @p enc with room for 33 bytes.
+    void encode(bm::encoder& enc) const BMNOEXCEPT;
+
+    /// Replace this map from @p dec, consuming its descriptor and map bytes.
+    template<class DEC> void decode(DEC& dec);
+};
+
+inline
+unsigned sblock_polarity_map::count() const BMNOEXCEPT
+{
+    return bm::word_bitcount64(words[0]) + bm::word_bitcount64(words[1]) +
+           bm::word_bitcount64(words[2]) + bm::word_bitcount64(words[3]);
+}
+
+inline
+unsigned sblock_polarity_map::descriptor(unsigned& bytes) const BMNOEXCEPT
+{
+    const unsigned n = count();
+    const unsigned indexes = bm::min_value(n, 256u - n);
+    unsigned mode = indexes < 32 ? indexes | (n > 128 ? 128u : 0u) : 32u;
+    bytes = 1 + bm::min_value(indexes, 32u);
+    // Four H64 presence bytes plus at least one nonzero octet for a
+    // nonempty index list. Empty and singleton maps are frequent.
+    if (indexes > 5)
+    {
+        for (unsigned inv = 0; inv < 2; ++inv)
+        {
+            unsigned cost = 1 + 4;
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                const auto w = inv ? ~words[i] : words[i];
+                cost += bm::word_bitcount(bm::compute_h64_mask(w));
+            } // for i
+            if (cost < bytes)
+            {
+                bytes = cost;
+                mode = 33u | (inv << 7);
+            }
+        } // for inv
+    }
+    return mode;
+}
+
+inline
+void sblock_polarity_map::encode(bm::encoder& enc) const BMNOEXCEPT
+{
+    unsigned bytes;
+    const unsigned mode = descriptor(bytes);
+    const auto start = enc.get_pos();
+    (void)start;
+    enc.put_8(static_cast<unsigned char>(mode));
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        auto w = mode & 128u ? ~words[i] : words[i];
+        if (mode == 32)
+        {
+            for (unsigned j = 0; j < 8; ++j, w >>= 8)
+            {
+                enc.put_8(static_cast<unsigned char>(w));
+            } // for j
+        }
+        else if ((mode & 127u) == 33)
+        {
+            enc.put_h64(w);
+        }
+        else
+        {
+            while (w)
+            {
+                const unsigned bit = bm::word_bitcount64(bm::bmi_blsi_u64(w) - 1);
+                enc.put_8(static_cast<unsigned char>(64 * i + bit));
+                w = bm::bmi_bslr_u64(w);
+            } // while w
+        }
+    } // for i
+    BM_ASSERT(unsigned(enc.get_pos() - start) == bytes);
+}
+
+template<class DEC>
+void sblock_polarity_map::decode(DEC& dec)
+{
+    init();
+    const unsigned descriptor_byte = dec.get_8();
+    const unsigned mode = descriptor_byte & 127u;
+    bm::serialization_require(mode <= 33 && (mode != 32 || !(descriptor_byte & 128u)));
+    if (mode < 32)
+    {
+        unsigned previous = 0;
+        for (unsigned k = 0; k < mode; ++k)
+        {
+            const unsigned j = dec.get_8();
+            bm::serialization_require(!k || j > previous);
+            set(j);
+            previous = j;
+        } // for k
+    }
+    else
+    {
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            if (mode == 33)
+            {
+                words[i] = dec.get_h64();
+            }
+            else
+            {
+                for (unsigned j = 0; j < 8; ++j)
+                {
+                    words[i] |= bm::id64_t(dec.get_8()) << (8 * j);
+                } // for j
+            }
+        } // for i
+    }
+    if (descriptor_byte & 128u)
+    {
+        for (auto& word : words)
+        {
+            word = ~word;
+        } // for word
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/** \brief Internal wire-format constants for high-count superblocks.
+    \ingroup bvserial
+    @internal
+*/
+struct sblock_large_format
+{
+    static constexpr unsigned minimum = 65536; ///< Minimum positive-list cardinality.
+    static constexpr unsigned maximum = 196607; ///< Maximum positive-list cardinality.
+
+    /** \brief Internal flags following the leading polarity bit.
+        \ingroup bvserial
+        @internal
+        The low two bits select the superblock-index representation. Endpoint
+        flags select the first position and a second endpoint field. Opcode
+        98 (bm::set_sblock_bienc_large) stores the distance to the group end.
+        Opcode 111 (bm::set_sblock_bienc_selective) stores the corrected
+        inclusive span minus the exception count, zero for an empty list.
+        Positive lists use range3 to select one of two
+        16-bit cardinality residual ranges; inverse lists use it to select a
+        16-bit or 24-bit literal cardinality.
+    */
+    enum
+    {
+        sb16 = 1,       ///< Superblock index occupies 16 bits.
+        sb32 = 2,       ///< Superblock index occupies 32 bits.
+        sbgamma = 3,    ///< Superblock index plus one is gamma-coded.
+        min16 = 4,      ///< First corrected position occupies 16 bits.
+        min24 = 8,      ///< First position uses gamma high bits and 16 low bits.
+        range3 = 16,    ///< Upper positive count range or 24-bit inverse count.
+        max16 = 32,     ///< Corrected last-position tail occupies 16 bits.
+        max24 = 64,     ///< Corrected last-position tail occupies 24 bits.
+        corrected = 128 ///< Positions have a uniform minimum-gap correction.
+    };
+};
+
+/** \brief Internal high-count superblock BIC payload encoder.
+    \ingroup bvserial
+    @internal
+    \tparam OUT Bit-output type supporting gamma, BIC and fixed-width fields.
+*/
+template<class OUT>
+struct sblock_large_encoder
+{
+    /** \brief Encode one positive or inverse high-count superblock payload.
+        \ingroup bvserial
+        @internal
+        \tparam ValuesVect Resizable unsigned-position scratch container, using
+            the caller's application allocator.
+        \param out Destination bit accumulator; the caller owns its final flush.
+        \param original Strictly increasing superblock-relative positions.
+        \param n Number of positions; positive lists require minimum through
+            maximum, while inverse lists may be empty but cannot fill a superblock.
+        \param sb Absolute superblock index.
+        \param correction Uniform gap reduction: corrected position i equals
+            original[i] minus i times correction. The result must remain strictly
+            increasing; correction must fit in 16 bits and be zero for n below two.
+        \param values Reusable scratch receiving corrected positions. Its logical
+            size becomes n; retained capacity avoids allocations on subsequent calls.
+        \param inverse Encode clear-bit positions when true, set-bit positions otherwise.
+        \param selective Use literal count and excess span for opcode 111
+            (bm::set_sblock_bienc_selective). Requires inverse to be true.
+        \note The first and last corrected positions are explicit; BIC encodes only
+            the interior positions. Inverse empty lists retain endpoint placeholders.
+    */
+    template<class ValuesVect>
+    static void encode(OUT& out, const unsigned* original, unsigned n,
+                       unsigned sb, unsigned correction, ValuesVect& values,
+                       bool inverse = false, bool selective = false);
+};
+
+/** \brief Internal high-count superblock BIC payload decoder.
+    \ingroup bvserial
+    @internal
+    \tparam IN Bit-input type supporting gamma, BIC and fixed-width fields.
+*/
+template<class IN>
+struct sblock_large_decoder
+{
+    /** \brief Decode positions and metadata from one high-count superblock payload.
+        \ingroup bvserial
+        @internal
+        \tparam ValuesVect Resizable unsigned-position container using the caller's
+            application allocator.
+        \param in Source bit accumulator positioned after the opcode.
+        \param values Reusable output scratch. The first returned-count elements
+            contain strictly increasing, restored superblock-relative positions.
+            Its logical size is at least 65,536 because subsequent legacy records
+            may reuse the same storage; capacity is retained across calls.
+        \param sb Receives the absolute superblock index.
+        \param inverse Receives true for clear-bit positions, false for set-bit positions.
+        \param selective Require a literal exception count and exclude the reserved
+            sentinel for opcode 111 (bm::set_sblock_bienc_selective).
+        \return Number of valid positions in values, which may be zero.
+        \note Format checks use bm::serialization_require(). BIC recursion has
+            logarithmic depth; the position array is stored in the supplied container.
+    */
+    template<class ValuesVect>
+    static unsigned decode(IN& in, ValuesVect& values, unsigned& sb, bool& inverse,
+                           bool selective = false);
+};
+
+// -----------------------------------------------------------------------------
+
+template<class OUT>
+template<class ValuesVect>
+inline
+void sblock_large_encoder<OUT>::encode(OUT& out, const unsigned* original,
+                                     unsigned n, unsigned sb, unsigned correction,
+                                     ValuesVect& values, bool inverse, bool selective)
+{
+    BM_ASSERT(!selective || (inverse && n <= bm::set_sub_total_bits / 2));
+    bm::serialization_require(inverse ? n < bm::set_sub_total_bits :
+        n >= bm::sblock_large_format::minimum && n <= bm::sblock_large_format::maximum);
+    values.resize(n);
+    if (n)
+    {
+        ::memcpy(values.data(), original, size_t(n) * sizeof(unsigned));
+    }
+    for (unsigned i = 0; i < n; ++i)
+    {
+        values[i] -= i * correction;
+    } // for i
+
+    unsigned lo = n ? values[0] : 0;
+    unsigned tail = n ? bm::set_sub_total_bits - values[n - 1] : 1;
+    if (selective)
+    {
+        // Count the unused positions between the corrected endpoints.
+        // This fits 24 bits even for a singleton at position zero.
+        tail = n > 1 ? values[n - 1] - lo - (n - 1) : 0;
+    }
+    unsigned flags = ((inverse ? n >= bm::sblock_large_format::minimum :
+                      n >= 2 * bm::sblock_large_format::minimum) ?
+                      bm::sblock_large_format::range3 : 0) |
+                     (correction ? bm::sblock_large_format::corrected : 0);
+    flags |= sb < 8 ? bm::sblock_large_format::sbgamma :
+             sb > 65535 ? bm::sblock_large_format::sb32 :
+             sb > 255 ? bm::sblock_large_format::sb16 : 0;
+    flags |= lo > 65535 ? bm::sblock_large_format::min24 :
+             lo > 255 ? bm::sblock_large_format::min16 : 0;
+    flags |= tail > 65535 ? bm::sblock_large_format::max24 :
+             tail > 255 ? bm::sblock_large_format::max16 : 0;
+
+    out.put_bits(inverse ? 1u : 0u, 1);
+    out.put_bits(flags, 8);
+    if (inverse)
+    {
+        if (flags & bm::sblock_large_format::range3)
+        {
+            out.put_24_no(n);
+        }
+        else
+        {
+            out.put_16_no(static_cast<unsigned short>(n));
+        }
+    }
+    else
+    {
+        out.put_16_no(static_cast<unsigned short>(n -
+            (n >= 2 * bm::sblock_large_format::minimum ?
+             2 * bm::sblock_large_format::minimum : bm::sblock_large_format::minimum)));
+    }
+    if (flags & bm::sblock_large_format::min24)
+    {
+        out.gamma(lo >> 16);
+        out.put_16_no(static_cast<unsigned short>(lo & 65535));
+    }
+    else if (flags & bm::sblock_large_format::min16)
+    {
+        out.put_16_no(static_cast<unsigned short>(lo));
+    }
+    else
+    {
+        out.put_bits(lo, 8);
+    }
+
+    if (flags & bm::sblock_large_format::max24)
+    {
+        out.put_24_no(tail);
+    }
+    else if (flags & bm::sblock_large_format::max16)
+    {
+        out.put_16_no(static_cast<unsigned short>(tail));
+    }
+    else
+    {
+        out.put_bits(tail, 8);
+    }
+
+    if (correction)
+    {
+        unsigned code = correction < 16 ? 1 : correction < 256 ? 2 : 3;
+        out.gamma(code);
+        if (code == 1)
+        {
+            out.gamma(correction);
+        }
+        else if (code == 2)
+        {
+            out.put_bits(correction, 8);
+        }
+        else
+        {
+            out.put_16_no(static_cast<unsigned short>(correction));
+        }
+    }
+    if ((flags & 3) == bm::sblock_large_format::sbgamma)
+    {
+        out.gamma(sb + 1);
+    }
+    else if (flags & bm::sblock_large_format::sb32)
+    {
+        out.put_32_no(sb);
+    }
+    else if (flags & bm::sblock_large_format::sb16)
+    {
+        out.put_16_no(static_cast<unsigned short>(sb));
+    }
+    else
+    {
+        out.put_bits(sb, 8);
+    }
+
+    if (n > 2)
+    {
+        out.bic_encode_u32_cm(values.data() + 1, n - 2, lo + 1, values[n - 1] - 1);
+    }
+}
+
+template<class IN>
+template<class ValuesVect>
+inline
+unsigned sblock_large_decoder<IN>::decode(IN& in, ValuesVect& values,
+                                         unsigned& sb, bool& inverse, bool selective)
+{
+    inverse = bool(in.get_bits(1));
+    unsigned flags = in.get_bits(8);
+    unsigned n = inverse ? ((flags & bm::sblock_large_format::range3) ?
+                           in.get_24_no() : in.get_16_no()) :
+        bm::sblock_large_format::minimum + ((flags & bm::sblock_large_format::range3) ?
+                                    bm::sblock_large_format::minimum : 0) + in.get_16_no();
+    bm::serialization_require(!selective || (inverse && n <= bm::set_sub_total_bits / 2));
+    bm::serialization_require(
+        (flags & (bm::sblock_large_format::min16 | bm::sblock_large_format::min24)) !=
+                 (bm::sblock_large_format::min16 | bm::sblock_large_format::min24) &&
+        (flags & (bm::sblock_large_format::max16 | bm::sblock_large_format::max24)) !=
+                 (bm::sblock_large_format::max16 | bm::sblock_large_format::max24));
+    unsigned lo;
+    if (flags & bm::sblock_large_format::min24)
+    {
+        unsigned block = in.gamma();
+        bm::serialization_require(block < 256);
+        lo = (block << 16) + in.get_16_no();
+    }
+    else
+    {
+        lo = (flags & bm::sblock_large_format::min16) ? in.get_16_no() : in.get_bits(8);
+    }
+
+    unsigned tail = (flags & bm::sblock_large_format::max24) ? in.get_24_no() :
+                   (flags & bm::sblock_large_format::max16) ? in.get_16_no() : in.get_bits(8);
+    unsigned hi;
+    if (selective)
+    {
+        bm::serialization_require((n || !lo) && (n > 1 || !tail));
+        hi = lo + (n ? n - 1 : 0) + tail;
+    }
+    else
+    {
+        bm::serialization_require(tail && tail <= bm::set_sub_total_bits);
+        hi = bm::set_sub_total_bits - tail;
+    }
+    unsigned c = 0;
+    if (flags & bm::sblock_large_format::corrected)
+    {
+        unsigned code = in.gamma();
+        bm::serialization_require(code >= 1 && code <= 3);
+        c = code == 1 ? in.gamma() : code == 2 ? in.get_bits(8) : in.get_16_no();
+        bm::serialization_require(c && c <= 65535);
+    }
+    if ((flags & 3) == bm::sblock_large_format::sbgamma)
+    {
+        unsigned v = in.gamma();
+        bm::serialization_require(v);
+        sb = v - 1;
+    }
+    else
+    {
+        sb = (flags & bm::sblock_large_format::sb32) ? in.get_32_no() :
+             (flags & bm::sblock_large_format::sb16) ? in.get_16_no() : in.get_bits(8);
+    }
+
+    bm::serialization_require((n == 0 || (lo <= hi && hi - lo >= n - 1)) &&
+        (n >= 2 || !c) &&
+        bm::id64_t(hi) + bm::id64_t(n ? n - 1 : 0) * c < bm::set_sub_total_bits &&
+        bm::id64_t(sb) <= bm::id64_t(bm::id_max) / bm::set_sub_total_bits);
+
+    // Retain space for subsequent legacy records which reuse this pointer.
+    // BIC recursion is log2(n); scratch storage stays on the heap.
+    values.resize(n > 65536u ? n : 65536u);
+    if (n)
+    {
+        values[0] = lo;
+        values[n - 1] = hi;
+    }
+    if (n == 1)
+    {
+        bm::serialization_require(lo == hi);
+    }
+    if (n > 2)
+    {
+        in.bic_decode_u32_cm(values.data() + 1, n - 2, lo + 1, hi - 1);
+    }
+
+    for (unsigned i = 0; i < n; ++i)
+    {
+        values[i] += i * c;
+        bm::serialization_require(values[i] < bm::set_sub_total_bits &&
+                                  (!i || values[i] > values[i - 1]));
+    } // for i
+    if (selective && n && sb == bm::id_max / bm::set_sub_total_bits)
+    {
+        bm::serialization_require(values[n - 1] < bm::set_sub_total_bits - 1);
+    }
+    return n;
+}
+
+// -----------------------------------------------------------------------------
+// End internal superblock BIC codecs
+// -----------------------------------------------------------------------------
+
 /**
     Base deserialization class
     \tparam DEC Decoder type.
@@ -1356,6 +1863,7 @@ protected:
     bm::heap_vector<unsigned, Alloc, true> wave_map_; ///< Reusable encoded wave map.
     bm::heap_vector<unsigned, Alloc, true> wave_occupied_; ///< Reusable expanded occupied waves.
     bm::heap_vector<unsigned, Alloc, true> wave_full_; ///< Opcode-109 FULL-block positions.
+    bm::sblock_polarity_map sb_polarity_; ///< Last opcode 111 (bm::set_sblock_bienc_selective) polarity map.
     bm::heap_vector<unsigned, Alloc, true> arithmetic_word_positions_; ///< Copied-word scatter positions for opcode 107.
     bm::gap_arithmetic_decoder_workspace<Alloc> gap_arithmetic_workspace_; ///< Opcode-110 allocator-owned scratch.
     bm::gap_word_t*   id_array_ = 0; ///< ptr to idx array for temp decode use
@@ -1559,8 +2067,25 @@ protected:
                       block_idx_type nb,
                       bm::word_t* blk);
 
+   /** Decode one superblock and OR its contents into the destination.
+       @internal
+       @param btype Superblock opcode already consumed by the caller.
+       @param dec Decoder positioned at the payload, advanced past the record.
+       @param bv Destination vector retaining its existing bits.
+       @param expected_sb Group containing the current stream position.
+   */
    void decode_arr_sblock(unsigned char btype, decoder_type& dec,
-                         bvector_type&  bv);
+                          bvector_type& bv, unsigned expected_sb);
+
+   /** Apply the decoded polarity map and its sorted exceptions.
+       @internal
+       Uses the aligned temporary block for dense blocks containing holes.
+       @param bv Destination vector updated by bitwise OR within the requested range.
+       @param sb Absolute superblock index.
+       @param len Number of exceptions in the retained large list.
+       @return Source popcount before optional range clipping.
+   */
+   unsigned merge_selective_sblock(bvector_type& bv, unsigned sb, unsigned len);
 
    void decode_gaps_sblock(unsigned char btype, decoder_type& dec,
                            bvector_type&  bv);
@@ -3530,13 +4055,16 @@ const unsigned char set_block_bit_0runs_arithmetic = 107; //!< Opcode 107 (bm::s
 const unsigned char set_sblock_bienc_wave_runs = 108; //!< Opcode 108 (bm::set_sblock_bienc_wave_runs): experimental adaptive BIC/gamma map and paired-run payload; zero extension bit after width.
 const unsigned char set_sblock_bienc_wave_hierarchical = 109; //!< Opcode 109 (bm::set_sblock_bienc_wave_hierarchical): two-level wave maps, optional FULL-block map and up to eight run/gap dictionary entries.
 const unsigned char set_block_gap_arithmetic = 110; //!< Opcode 110 (bm::set_block_gap_arithmetic): two-context magnitude GAP base with unchanged BIC exceptions.
-// 111..127 VACANT: unassigned.
+/// Opcode 111 (bm::set_sblock_bienc_selective) stores block polarities and BIC exceptions.
+const unsigned char set_sblock_bienc_selective = 111;
+// 112..127 VACANT: unassigned.
 // 128..255 are packed zero-run framing, NOT available for ordinary opcodes.
 // Retired experimental streams require their original decoder. In particular,
 // earlier experiments using 90 or 97 require their original decoder.
 
 /// Compile-time guard for new assignments; do not include vacant IDs here.
 constexpr unsigned char serialization_new_opcodes[] = {
+    bm::set_sblock_bienc_selective,
     set_block_bwt,
     set_block_bwt_full_post,
     set_block_periodic_groups, set_block_bwt_periodic_post,
@@ -3636,7 +4164,110 @@ struct large_sblock_workspace
     bm::heap_vector<unsigned char, allocator_type, true> trial; ///< Trial record bytes.
     bm::heap_vector<unsigned, allocator_type, true> full_blocks; ///< FULL indexes for opcode-109 trial.
     bm::heap_vector<unsigned char, allocator_type, true> wave_trial; ///< FULL-aware opcode-109 record.
+    bm::heap_vector<unsigned char, allocator_type, true> selective_trial; ///< Encoded polarity map and exceptions.
+
+    /** Encode the sorted positions in values, reusing correction scratch.
+        @param enc Destination following the opcode and optional polarity map.
+        @param sb Absolute superblock index.
+        @param literal Use the literal count layout for holes or mixed polarities.
+        @param selective Store excess span for a mixed-polarity record.
+    */
+    void encode_positions(bm::encoder& enc, unsigned sb, bool literal, bool selective);
+
+    /** Try opcode 111 (bm::set_sblock_bienc_selective) for one source group.
+        @param bv Borrowed input vector, unchanged.
+        @param sb Absolute superblock index.
+        @return Complete bytes in selective_trial, or zero for an ineligible group.
+        Reuses values and transformed before the other high-count trials.
+    */
+    size_t encode_selective(const BV& bv, unsigned sb);
 };
+
+template<class BV>
+void large_sblock_workspace<BV>::encode_positions(bm::encoder& enc, unsigned sb,
+                                                  bool literal, bool selective)
+{
+    const unsigned n = unsigned(values.size());
+    unsigned gap = ~0u;
+    for (unsigned k = 1; k < n && gap > 1; ++k)
+    {
+        gap = bm::min_value(gap, values[k] - values[k - 1]);
+    } // for k
+    const unsigned correction = n < 2 ? 0 : bm::min_value(gap - 1, 65535u);
+    bm::bit_out<bm::encoder> bits(enc);
+    bm::sblock_large_encoder<decltype(bits)>::encode(
+        bits, values.data(), n, sb, correction, transformed, literal, selective);
+}
+
+template<class BV>
+size_t large_sblock_workspace<BV>::encode_selective(const BV& bv, unsigned sb)
+{
+    const auto& blocks = bv.get_blocks_manager();
+    bm::sblock_polarity_map polarity;
+    unsigned n = 0;
+    const bool final_sb = sb == bm::id_max / bm::set_sub_total_bits;
+    for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
+    {
+        const auto* block = blocks.get_block_ptr(sb, j);
+        if (!block)
+        {
+            continue;
+        }
+        const unsigned width = bm::gap_max_bits -
+            unsigned(final_sb && j == bm::set_sub_array_size - 1);
+        const unsigned bc = IS_FULL_BLOCK(block) ? width : blocks.block_bitcount(block);
+        BM_ASSERT(bc <= width);
+        if (bc > width / 2)
+        {
+            polarity.set(j);
+        }
+        n += bm::min_value(bc, width - bc);
+        if (n > bm::sblock_large_format::maximum)
+        {
+            return 0;
+        }
+    } // for j
+    if (!polarity.count())
+    {
+        return 0;
+    }
+
+    // One spare entry for a complemented id_max sentinel and one for the
+    // strict GAP conversion bound. Never enumerate the dense original.
+    values.resize(n + 2);
+    unsigned used = 0;
+    for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
+    {
+        const auto* block = blocks.get_block_ptr(sb, j);
+        if (!block || IS_FULL_BLOCK(block))
+        {
+            continue;
+        }
+        const bool inv = polarity.test(j);
+        unsigned* dst = values.data() + used;
+        unsigned len = BM_IS_GAP(block) ?
+            bm::gap_convert_to_arr(dst, BMGAP_PTR(block), unsigned(values.size()) - used, inv) :
+            bm::bit_block_convert_to_arr(dst, block, inv);
+        if (inv && final_sb && j == bm::set_sub_array_size - 1)
+        {
+            bm::serialization_require(len && dst[len - 1] == bm::set_block_mask);
+            --len;
+        }
+        for (unsigned k = 0; k < len; ++k)
+        {
+            dst[k] += j << bm::set_block_shift;
+        } // for k
+        used += len;
+    } // for j
+    bm::serialization_require(used == n);
+    values.resize(n);
+    selective_trial.resize(size_t(n) * sizeof(unsigned) + 1024);
+    bm::encoder enc(selective_trial.data(), selective_trial.size());
+    enc.put_8(bm::set_sblock_bienc_selective);
+    polarity.encode(enc);
+    encode_positions(enc, sb, true, true);
+    return enc.size();
+}
 
 template<class BV>
 inline
@@ -3796,6 +4427,7 @@ void serializer<BV>::set_compression_level(unsigned clevel) BMNOEXCEPT
     // padded records before choosing the wave format.
     wave_experiment_ = clevel == 10 ? 1u : clevel >= 8 ? 4u : 0u;
     sblock_large_enabled_ = clevel >= 8;
+    sblock_selective_enabled_ = clevel >= 8;
     sblock_large_inverse_limit_ = 196607;
     sblock_gap_tolerance_ = 100;
     bwt_enabled_ = periodic_enabled_ = false;
@@ -8035,9 +8667,12 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
     ::memcpy(compression_stat_, stats_plain, sizeof(stats_plain));
 }
 
-/** \brief Replace eligible superblock spans only when opcode 98 saves bytes.
+/** \brief Replace an eligible span only when the complete records save bytes.
     \ingroup bvserial
-    \internal
+    @internal
+    Compares high-count BIC (98, bm::set_sblock_bienc_large), hierarchical
+    waves (109, bm::set_sblock_bienc_wave_hierarchical) and selective BIC
+    (111, bm::set_sblock_bienc_selective) with the existing span.
     \tparam BV Application bvector type, including its allocator.
     \param bv Source bvector used to enumerate candidate positions.
     \param baseline Ordinary serialized stream, retained as the exact fallback.
@@ -8053,7 +8688,10 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
     // encoder::memcpy requires a spare byte even when the unchanged baseline
     // exactly fills the output. Trim the workspace to the actual record below.
     selected.resize(baseline.size() + 1, false);
-    if (bv.count() < bm::sblock_large_format::minimum ||
+    const bool selective = compression_level_ >= 8 && sblock_selective_enabled_;
+    const unsigned minimum = selective ? bm::gap_max_bits / 2 + 1 :
+                                         bm::sblock_large_format::minimum;
+    if (bv.count() < minimum ||
         (baseline.data()[0] & bm::BM_HM_ID_LIST))
     {
         ::memcpy(selected.data(), baseline.data(), baseline.size());
@@ -8166,10 +8804,13 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
         }
         unsigned span = unsigned(last - first + 1), zeros = span - count;
         bool inverse = count > span / 2 && zeros <= sblock_large_inverse_limit_;
-        if (inverse || (count >= bm::sblock_large_format::minimum &&
-                        count <= bm::sblock_large_format::maximum))
+        const bool large = inverse || (count >= bm::sblock_large_format::minimum &&
+                                       count <= bm::sblock_large_format::maximum);
+        const size_t selective_bytes = selective && count > bm::gap_max_bits / 2 &&
+            count < span ? workspace.encode_selective(bv, unsigned(sb)) : 0;
+        if (large || selective_bytes)
         {
-            const unsigned listed = inverse ? zeros : count;
+            const unsigned listed = large ? (inverse ? zeros : count) : 0;
             values.clear();
             values.reserve(listed);
             if (inverse)
@@ -8183,7 +8824,7 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                     values.push_back(unsigned(*e - first));
                 } // for e
             }
-            else
+            else if (large)
             {
                 for (auto e = bv.get_enumerator(first);
                      e.valid() && bm::id64_t(*e) - first < bm::set_sub_total_bits; ++e)
@@ -8222,29 +8863,28 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                         bm::serialization_require(ones || zero_run);
                         write_run(tail_enc, starts[j] - end, ones);
                     }
-                    trial.resize(size_t(listed) * sizeof(unsigned) + 1024);
-                    bm::encoder encoded(trial.data(), trial.size());
-                    encoded.put_8(bm::set_sblock_bienc_large);
-                    unsigned gap = ~0u;
-                    for (unsigned k = 1; k < listed; ++k)
-                    {
-                        gap = bm::min_value(gap, values[k] - values[k - 1]);
-                    } // for k
-                    unsigned correction = listed < 2 ? 0 : bm::min_value(gap - 1, 65535u);
-                    {
-                        bit_out_type bits(encoded);
-                        bm::sblock_large_encoder<decltype(bits)>::encode(
-                            bits, values.data(), listed, unsigned(sb), correction,
-                            transformed, inverse);
-                    }
                     const size_t old_bytes = offsets[j] - offsets[i];
-                    size_t best_record_bytes = encoded.size();
-                    const unsigned char* best_record = trial.data();
+                    size_t best_record_bytes = old_bytes;
+                    const unsigned char* best_record = nullptr;
                     unsigned best_opcode = bm::set_sblock_bienc_large;
+                    // The legacy inverse tail cannot represent distance 2^24
+                    // from position zero and reserves the 24-bit all-ones value.
+                    const bool tail_overflow = inverse &&
+                        ((listed == 1 && values[0] <= 1) ||
+                         (listed == 2 && !values[0] && values[1] <= 65536));
+                    if (large && !tail_overflow)
+                    {
+                        trial.resize(size_t(listed) * sizeof(unsigned) + 1024);
+                        bm::encoder encoded(trial.data(), trial.size());
+                        encoded.put_8(bm::set_sblock_bienc_large);
+                        workspace.encode_positions(encoded, unsigned(sb), inverse, false);
+                        best_record_bytes = encoded.size();
+                        best_record = trial.data();
+                    }
 
                     // The FULL map is part of opcode 109 whenever hierarchical
                     // wave selection is enabled by the active policy.
-                    if (sblock_wave_enabled_ && wave_experiment_ && !inverse)
+                    if (large && sblock_wave_enabled_ && wave_experiment_ && !inverse)
                     {
                         auto& full = workspace.full_blocks;
                         full.clear();
@@ -8336,6 +8976,12 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                                 }
                             }
                         }
+                    }
+                    if (selective_bytes && selective_bytes < best_record_bytes)
+                    {
+                        best_record_bytes = selective_bytes;
+                        best_record = workspace.selective_trial.data();
+                        best_opcode = bm::set_sblock_bienc_selective;
                     }
                     const size_t new_bytes = best_record_bytes + tail_enc.size();
                     if (new_bytes < old_bytes)
@@ -8444,25 +9090,41 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
                 bool is_sparse_sub = bman.is_sparse_sblock(
                     i0, sparse_cutoff_, sub_stat, sblock_gap_tolerance_);
 
+                // Low levels avoid BIC trials at or above 40% occupancy.
+                // The survey includes all 256 slots, many of which may be empty.
+                const unsigned occupied = sub_stat.effective_blocks;
+                if (is_sparse_sub && compression_level_ <= 7 &&
+                    5 * sub_stat.bv_count >= 2 * occupied * bm::gap_max_bits)
+                {
+                    is_sparse_sub = false;
+                }
                 // XOR reference compression disables the sparse SUB serial.
                 if ((compression_level_ >= 5) && (ref_vect_ == 0))
                 {
                     if (is_sparse_sub && sub_stat.bv_count < 65536)
                     {
-                        header_flag_ |= BM_HM_SPARSE;
                         // At most 65535 integers, each using at most 32 bits
                         // in BIC, plus scalar metadata and word padding.
                         if (!out.reserve(output_buffer_,
                                 size_t(65536) * sizeof(unsigned) + 1024))
                             return false;
-                        const unsigned char* route_begin =
-                            gap_route_diagnostics_ ? enc.get_pos() : 0;
+                        unsigned char* route_begin = enc.get_pos();
                         if (sblock_adaptive_enabled_ || sblock_wave_enabled_)
                             bienc_arr_sblock_select(bv, i0, enc);
                         else
                         {
                             bienc_arr_sblock(bv, i0, enc);
                         }
+                        // Compare the best complete superblock against plain BIT
+                        // records. Omitted zero runs make this a conservative gate.
+                        const size_t raw_bytes = occupied * (bm::set_block_alloc_size + 1u);
+                        if (size_t(enc.get_pos() - route_begin) >= raw_bytes)
+                        {
+                            --compression_stat_[*route_begin];
+                            enc.set_pos(route_begin);
+                            goto ordinary_block;
+                        }
+                        header_flag_ |= bm::BM_HM_SPARSE;
                         if (gap_route_diagnostics_)
                         {
                             ++gap_route_stats_.superblocks;
@@ -8504,6 +9166,7 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
             break;
         }
 
+    ordinary_block:
         const bm::word_t* blk = bman.get_block(i0, j0);
 
         // ----------------------------------------------------
@@ -9284,6 +9947,13 @@ unsigned deseriaizer_base<DEC, BLOCK_IDX, Alloc>::read_bic_sb_arr(
 
     switch (block_type)
     {
+    case bm::set_sblock_bienc_selective:
+        sb_polarity_.decode(dec);
+        bm::serialization_require(sb_polarity_.count() != 0);
+        len = bm::sblock_large_decoder<decltype(bin)>::decode(
+            bin, large_sb_ids_, *sb_idx, large_sb_inverse_, true);
+        sb_id_array_ = large_sb_ids_.data();
+        return len;
     case bm::set_sblock_bienc_large:
         len=bm::sblock_large_decoder<decltype(bin)>::decode(bin,large_sb_ids_,*sb_idx,large_sb_inverse_);
         sb_id_array_=large_sb_ids_.data();
@@ -10687,15 +11357,88 @@ void deserializer<BV, DEC>::normalize_decoded_blocks(
 }
 
 template<class BV, class DEC>
+unsigned deserializer<BV, DEC>::merge_selective_sblock(
+    bvector_type& bv, unsigned sb, unsigned len)
+{
+    const unsigned* arr = this->large_sb_ids_.data();
+    const block_idx_type base = block_idx_type(sb) * bm::set_sub_array_size;
+    unsigned pos = 0;
+    unsigned count = 0;
+    for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
+    {
+        const unsigned begin = pos;
+        while (pos < len && (arr[pos] >> bm::set_block_shift) == j)
+        {
+            ++pos;
+        } // while pos
+        const bool inv = this->sb_polarity_.test(j);
+        if (!inv && begin == pos)
+        {
+            continue;
+        }
+        const block_idx_type nb = base + j;
+        const size_type first = size_type(nb) << bm::set_block_shift;
+        const size_type last = bm::min_value(size_type(first + bm::set_block_mask),
+                                             size_type(bm::id_max - 1));
+        count += inv ? unsigned(last - first + 1) - (pos - begin) : pos - begin;
+        if (is_range_set_ && (idx_to_ < first || idx_from_ > last))
+        {
+            continue;
+        }
+        const auto left = is_range_set_ && idx_from_ > first ? idx_from_ : first;
+        const auto right = is_range_set_ && idx_to_ < last ? idx_to_ : last;
+        if (!inv)
+        {
+            for (unsigned k = begin; k < pos; ++k)
+            {
+                const size_type id = first + (arr[k] & bm::set_block_mask);
+                if (id >= left && id <= right)
+                {
+                    bv.set_bit_no_check(id);
+                }
+            } // for k
+        }
+        else if (begin == pos)
+        {
+            bv.set_range(left, right);
+        }
+        else
+        {
+            // A hole must never clear a bit already present in the OR target.
+            bm::bit_block_set(temp_block_, 0);
+            bm::or_bit_block(temp_block_, unsigned(left - first), unsigned(right - left + 1));
+            for (unsigned k = begin; k < pos; ++k)
+            {
+                bm::clear_bit(temp_block_, arr[k] & bm::set_block_mask);
+            } // for k
+            bv.combine_operation_with_block(nb, temp_block_, 0, bm::BM_OR);
+        }
+    } // for j
+    normalize_decoded_blocks(bv.get_blocks_manager(), base, base + bm::set_sub_array_size - 1);
+    return count;
+}
+
+template<class BV, class DEC>
 void deserializer<BV, DEC>::decode_arr_sblock(unsigned char  btype,
                                               decoder_type&  dec,
-                                              bvector_type&  bv)
+                                              bvector_type&  bv,
+                                              unsigned expected_sb)
 {
     unsigned sb;
     unsigned* arr = this->sb_id_array_;
 
     const unsigned char* rec_begin = sblock_bic_records_ ? dec.get_pos() : 0;
     unsigned len = this->read_bic_sb_arr(dec, btype, arr, &sb);
+    if (btype == bm::set_sblock_bienc_selective)
+    {
+        bm::serialization_require(sb == expected_sb);
+        const unsigned count = merge_selective_sblock(bv, sb, len);
+        if (sblock_bic_records_)
+        {
+            sblock_bic_records_->push_back({count, unsigned(dec.get_pos() - rec_begin) + 1});
+        }
+        return;
+    }
     if (btype==bm::set_sblock_bienc_large ||
         btype==bm::set_sblock_bienc_wave_hierarchical)
     {
@@ -11128,6 +11871,24 @@ std::cout << "size=" << dec_last_size;
                 record_bound = size_t(131071) * sizeof(unsigned) + 1024;
             }
         }
+        if (btype == bm::set_sblock_bienc_selective && IN::streaming)
+        {
+            // Descriptor, up to four H64 words and the literal-count prefix.
+            if (!in.prepare(48))
+            {
+                return size_t(-1);
+            }
+            decoder_type probe = dec;
+            bm::sblock_polarity_map polarity;
+            polarity.decode(probe);
+            bm::bit_in<decoder_type> prefix(probe);
+            bm::serialization_require(prefix.get_bits(1) == 1);
+            const unsigned flags = prefix.get_bits(8);
+            const unsigned count = flags & bm::sblock_large_format::range3 ?
+                prefix.get_24_no() : prefix.get_16_no();
+            bm::serialization_require(count <= bm::set_sub_total_bits / 2);
+            record_bound = size_t(count) * sizeof(unsigned) + 1024;
+        }
         if (btype==bm::set_sblock_bienc_large)
         {
             // Peek only the fixed prefix to size the bounded stream window to
@@ -11472,10 +12233,12 @@ dec_last_size = dec_size;
             case bm::set_sblock_bienc_adaptive:
             case bm::set_sblock_bienc_wave_hierarchical:
             case bm::set_sblock_bienc_wave_runs:
+            case bm::set_sblock_bienc_selective:
             case bm::set_sblock_bienc_large:
             {
                 unsigned sb = 0;
                 this->read_bic_sb_arr(dec, btype, this->sb_id_array_, &sb);
+                bm::serialization_require(btype != bm::set_sblock_bienc_selective || sb == i0);
                 nb_i += (bm::set_sub_array_size - j0);
                 continue; // bypass ++i;
             }
@@ -11774,8 +12537,9 @@ dec_last_size = dec_size;
         case bm::set_sblock_bienc_adaptive:
         case bm::set_sblock_bienc_wave_hierarchical:
         case bm::set_sblock_bienc_wave_runs:
+        case bm::set_sblock_bienc_selective:
         case bm::set_sblock_bienc_large:
-            decode_arr_sblock(btype, dec, bv);
+            decode_arr_sblock(btype, dec, bv, i0);
             nb_i += (bm::set_sub_array_size - j0);
             continue; // bypass ++i;
         case bm::set_sblock_bienc_gaps_v3:
@@ -12112,6 +12876,7 @@ dec_last_size = dec_size;
          btype == set_sblock_bienc_adaptive ||
          btype == set_sblock_bienc_wave_hierarchical ||
          btype == set_sblock_bienc_wave_runs ||
+         btype == bm::set_sblock_bienc_selective ||
          btype == set_sblock_bienc_large))
     {
         const size_t end_pos=in.tell();
@@ -12820,6 +13585,7 @@ void serial_stream_iterator<DEC, BLOCK_IDX, Alloc>::next()
         case set_sblock_bienc_adaptive:
         case set_sblock_bienc_wave_hierarchical:
         case set_sblock_bienc_wave_runs:
+        case bm::set_sblock_bienc_selective:
         case set_sblock_bienc_large:
             BM_ASSERT(0); 
             BM_FALLTHROUGH;

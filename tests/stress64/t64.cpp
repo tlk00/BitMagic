@@ -205,6 +205,7 @@ bool is_fast = false;
 #include "../common/sparse_serial_levels_tests.h"
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
+#include "../common/selective_sblock_tests.h"
 #include "../common/gap_arithmetic_selection_tests.h"
 #include "../common/file_readback.h"
 
@@ -27398,6 +27399,7 @@ void show_help()
         << "-bvb0, -bvb1a/b/c  - bit-vector basic subgroups" << endl
         << "-complexity           - vector/XOR complexity, all-pairs interval oracle" << endl
         << "-bvser (-bvset)       - bit-vector serialization " << endl
+        << "-sb111                - selective superblock serialization" << endl
         << "-xorser               - XOR GAP cutoff round trip across the 32-bit boundary" << endl
         << "-fileser              - file serialization beyond 32-bit space" << endl
         << "-svser                - sparse-vector level/opcode/index/gather tests" << endl
@@ -27444,6 +27446,7 @@ bool         is_bvbasic = false;
 bool         is_bvbasic_part[4] = {};
 bool         is_complexity = false;
 bool         is_bvser = false;
+bool         is_sb111 = false; ///< Focused selective superblock checks.
 bool         is_xor_ser = false;
 bool         is_sv_ser = false;
 bool         is_file_ser = false;
@@ -27597,6 +27600,12 @@ int parse_args(int argc, char *argv[])
         {
             is_all = false;
             is_xor_ser = true;
+            continue;
+        }
+        if (arg == "-sb111")
+        {
+            is_all = false;
+            is_sb111 = true;
             continue;
         }
         if (arg == "-bvser" || arg == "-bvset")
@@ -28219,6 +28228,16 @@ int main(int argc, char *argv[])
         CheckAllocLeaks(false);
         ReportTestBlockDone("-svser");
     }
+    if (is_sb111 || is_all || is_bvser || is_bvbasic)
+    {
+        selective_sblock_test::Run<bvect>(is_pedantic);
+        CheckAllocLeaks(false);
+        if (is_sb111)
+        {
+            ReportTestBlockDone("-sb111");
+        }
+    }
+
     if (is_xor_ser || is_all || is_bvser || is_bvbasic)
     {
         TestXorGapCutoffRoundTrip64();

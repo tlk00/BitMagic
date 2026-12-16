@@ -1746,7 +1746,8 @@ public:
         if (!blk_blk || (bm::word_t*)blk_blk == FULL_BLOCK_FAKE_ADDR)
             return false;
 
-        bm::id_t cnt_sum(0), effective_blocks(0), gap_len_sum(0);
+        bm::id_t cnt_sum(0), gap_len_sum(0);
+        unsigned& effective_blocks = sub_stat.effective_blocks;
         for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
         {
             const bm::word_t* blk = sub_stat.blocks[j] = blk_blk[j];

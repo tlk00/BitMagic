@@ -217,6 +217,7 @@ bool is_fast = false;
 #include "../common/sparse_serial_levels_tests.h"
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
+#include "../common/selective_sblock_tests.h"
 #include "../common/gap_arithmetic_selection_tests.h"
 #include "../common/file_readback.h"
 
@@ -51773,6 +51774,7 @@ void show_help()
         << "-bvb1a..d             - independent bit-vector basic part 1 groups" << endl
         << "-bvb1d0..2            - smaller mutation/block groups" << endl
         << "-bvser (-bvset)       - bit-vector serialization " << endl
+        << "-sb111                - selective superblock serialization" << endl
         << "-gap110               - focused GAP arithmetic correctness (no timing output)" << endl
         << "-bvops (-bvo, -bvl)   - bit-vector logical operations" << endl
         << "-bvl0a..b,-bvl1a..d   - split logical-operation stress groups" << endl
@@ -51832,6 +51834,7 @@ bool         is_bvb1 = false;
 bool         is_bvb1_part[4] = {};
 bool         is_bvb1d_part[3] = {};
 bool         is_bvser = false;
+bool         is_sb111 = false; ///< Focused selective superblock checks.
 bool         is_gap110 = false; ///< Focused opcode-110 correctness checks, without timing output.
 bool         is_bvops = false;
 bool         is_bvops0 = false;
@@ -52048,6 +52051,12 @@ int parse_args(int argc, char *argv[])
         {
             is_all = false;
             is_gap110 = true;
+            continue;
+        }
+        if (arg == "-sb111")
+        {
+            is_all = false;
+            is_sb111 = true;
             continue;
         }
         if (arg == "-bvser" || arg == "-bvset")
@@ -57850,6 +57859,16 @@ return 0;
             ReportTestBlockDone("-bvb");
      }
 
+
+    if (is_sb111 || is_all || is_bvser || is_bvbasic || is_ser)
+    {
+        selective_sblock_test::Run<bvect>(is_pedantic);
+        CheckAllocLeaks(false);
+        if (is_sb111)
+        {
+            ReportTestBlockDone("-sb111");
+        }
+    }
 
     // Run the transform and indexed-gather regressions once, including
     // when both serialization selectors are supplied.
