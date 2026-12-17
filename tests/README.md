@@ -13,17 +13,22 @@ Common headers may depend on other common headers and library headers. Keep
 helpers used by just one driver with that driver. Some existing fixture headers
 expect types declared by their including driver; they are not standalone APIs.
 
-## Parallel sparse-vector serialization
+## Parallel bit-vector and sparse-vector serialization
 
 Build `bmptest` with CMake or run `make -C tests/test_threads` for `ptest`.
-The default workload includes the RAM checks. Select just those checks with
-`--svchunks`, or include the RSC temporary-file example with `--svchunks-dir`.
+The default workload includes both RAM checks. Select the `bvector<>` test
+with `--bvchunks`, the sparse-vector tests with `--svchunks`, or pass both.
+The bit-vector test covers long ZERO and FULL runs at compression levels 6,
+8 and 10. At level 8 it submits tasks in reverse order. It concatenates the
+results in plan order and uses an index to read across each run boundary.
 
 ```sh
+./tests/test_threads/ptest --bvchunks -j 4
 ./tests/test_threads/ptest --svchunks -j 4
 ./tests/test_threads/ptest --svchunks-dir . --svchunks-pattern 'test_chunk_###.bm.tmp' -j 4
 ```
 
+Use `--svchunks-dir` to include the RSC temporary-file example.
 The directory must already exist and be writable. Each run creates a fresh
 subdirectory there. The optional filename pattern uses exactly one `###`
 for the chunk number, starting at `001`. The default is `test_chunk_###.bm.tmp`.
@@ -33,7 +38,7 @@ The test also checks cleanup after a simulated write failure.
 
 Both mutex and spin-lock pools run the [chunk serialization tests](test_threads/ptest.cpp).
 They check byte equality with sequential chunk encoding, indexed reads and
-round trips. The [task builder](../docs/sparse-vector-chunks.md#using-a-thread-pool)
+round trips. The sparse-vector [task builder](../docs/sparse-vector-chunks.md#using-a-thread-pool)
 reuses the serializer's internal XOR model.
 
 ## Stress workload modes
@@ -217,7 +222,7 @@ The standalone targets are `bm_debug_allocator_test`,
 `bm_serial_compression_levels`, `bm_serial_gap_normalization`,
 `bm_serial_opcode_registry`, and `bm_serial_released_compat`.
 Build the registered regression targets and `bmptest` before running CTest.
-The `parallel_sv_chunks` test uses RAM only.
+The `parallel_bv_chunks` and `parallel_sv_chunks` tests use RAM only.
 
 ```sh
 ctest --test-dir /tmp/bm-tests --output-on-failure

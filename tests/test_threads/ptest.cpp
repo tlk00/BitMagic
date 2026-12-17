@@ -46,10 +46,12 @@ For more information please visit:  http://bitmagic.io
 #include <mutex>
 
 #include <functional>
+#include <atomic>
 #include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -84,6 +86,7 @@ For more information please visit:  http://bitmagic.io
 
 // The shared index and round-trip checks use the full stress workload here.
 static constexpr bool is_fast = false;
+#include "../common/serialization_chunk_tests.h"
 #include "../common/sparse_serial_chunk_tests.h"
 
 using namespace bm;
@@ -97,7 +100,8 @@ using namespace std;
 
 unsigned                                num_threads = 4;
 bool                                    gather_only = false;
-bool                                    chunks_only = false;
+bool                                    bv_chunks = false;
+bool                                    sv_chunks = false;
 std::filesystem::path                   chunk_directory;
 std::string                             chunk_pattern = "test_chunk_###.bm.tmp";
 
@@ -890,6 +894,115 @@ private:
     bm::task_batch_base& batch_; ///< Original batch in assembly order.
 };
 
+/** Serialize a single immutable bvector directly through the pool named by
+    @p label. Submit chunks in both orders and concatenate in plan order.
+    Compare with sequential chunk encoding, then check full and indexed reads.
+*/
+template<class Pool>
+void RunBitVector(const char* label)
+{
+    using Writer = bm::serializer<bvect>;
+    using Part = bm::bv_serialization_chunk;
+    using Kind = Part::chunk_type;
+    constexpr bvect::size_type span = bm::set_sub_total_bits;
+    const bvect::size_type base = sizeof(bvect::size_type) == 8 ?
+        bvect::size_type(1ull << 32) : 0;
+
+    // Three data chunks separated by three FULL groups and three ZERO groups.
+    bvect source;
+    source.resize(base + 8 * span + 10 * bm::gap_max_bits);
+    source.set_range(base + span - 17, base + 4 * span + 17);
+    std::mt19937 random(2026);
+    for (unsigned group : {0u, 4u, 8u})
+    {
+        for (unsigned i = 0; i < 8192; ++i)
+        {
+            auto offset = unsigned(random() % (9 * bm::gap_max_bits));
+            source.set(base + group * span + offset);
+        } // for i
+    } // for group
+    source.optimize();
+    bm::bv_serialization_planner<bvect> planner(source);
+    std::vector<Part> chunks;
+    planner.build_plan(std::back_inserter(chunks));
+    const size_t first = base ? 1 : 0;
+    assert(chunks.size() == first + 5);
+    assert(chunks[first + 1].type == Kind::full_run && chunks[first + 1].sb_count == 3);
+    assert(chunks[first + 3].type == Kind::zero_run && chunks[first + 3].sb_count == 3);
+
+    Pool pool;
+    pool.start(num_threads);
+    Writer settings;
+    std::vector<Writer::buffer> parts(chunks.size());
+    for (unsigned level : {6u, 8u, 10u})
+    {
+        settings.set_compression_level(level);
+        settings.set_bookmarks(level == 6, 4);
+        const auto expected = serialization_chunk_test::Concatenate(source, settings);
+        bm::task_batch<bv_allocator_type> batch;
+        auto& tasks = batch.get_task_vector();
+        tasks.reserve(chunks.size());
+        for (size_t i = 0; i < chunks.size(); ++i)
+        {
+            tasks.emplace_back([&, i](void*)
+            {
+                thread_local Writer worker;
+                worker.copy_settings_from(settings);
+                worker.set_chunk(chunks[i]);
+                worker.serialize(source, parts[i]);
+                worker.unset_chunk();
+                return 0;
+            });
+        } // for i
+        if (level == 8)
+        {
+            ReverseBatch reverse(batch);
+            Execute(pool, reverse);
+        }
+        else
+        {
+            Execute(pool, batch);
+        }
+        std::vector<unsigned char> blob;
+        blob.reserve(expected.size());
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            assert(tasks[i].done.load(std::memory_order_acquire) && !tasks[i].err_code);
+            const auto& part = parts[i];
+            assert(part.size() && part.size() <= chunks[i].max_serialize_mem);
+            blob.insert(blob.end(), part.data(), part.data() + part.size());
+        } // for i
+        assert(blob == expected);
+        bvect restored;
+        restored.resize(0);
+        assert(bm::deserialize(restored, blob.data()) == blob.size());
+        assert(restored.size() == source.size() && restored == source);
+
+        // Gather blocks on both sides of each FULL and ZERO run boundary.
+        bm::deserialization_index<bvect> index;
+        bm::deserializer<bvect, bm::decoder> reader;
+        bvect dry, mask, digest, gathered;
+        reader.set_deserialization_index_construct(&index);
+        assert(reader.deserialize(dry, blob.data()) == blob.size());
+        reader.unset_deserialization_index();
+        for (unsigned group : {1u, 4u, 5u, 8u})
+        {
+            const auto boundary = base + group * span;
+            mask.set_range(boundary - bm::gap_max_bits, boundary + bm::set_block_mask);
+        } // for group
+        mask.build_block_digest(digest);
+        reader.set_deserialization_index_use(&index);
+        reader.set_block_digest_vector_use(&digest);
+        assert(reader.deserialize(gathered, blob.data()) == blob.size());
+        gathered &= mask;
+        mask &= source;
+        assert(gathered == mask);
+    } // for level
+    pool.set_stop_mode(Pool::stop_when_done);
+    pool.join();
+    std::cout << "Parallel bvector chunks (" << label << ") passed" << std::endl;
+}
+
 /** Check the same @p plan with a direct sequential encoder and the running
     @p pool. Vary batch sizes and submission order, then validate indexed and
     ordinary reads against @p source. Return the assembled reference bytes.
@@ -1268,6 +1381,7 @@ void show_help()
     std::cerr
         << "BitMagic C++ stress test for parallel algorithms " << endl
         << "--gather                - run only L8 gather parity fixtures" << endl
+        << "--bvchunks              - run only parallel bit-vector chunk tests" << endl
         << "--svchunks              - run only parallel sparse-vector chunk tests" << endl
         << "--svchunks-dir DIR      - include file checks in a writable directory (implies --svchunks)" << endl
         << "--svchunks-pattern NAME - filename with one ###, default test_chunk_###.bm.tmp" << endl
@@ -1297,9 +1411,14 @@ int parse_args(int argc, char *argv[])
             gather_only = true;
             continue;
         }
+        if (arg == "--bvchunks")
+        {
+            bv_chunks = true;
+            continue;
+        }
         if (arg == "--svchunks")
         {
-            chunks_only = true;
+            sv_chunks = true;
             continue;
         }
         if (arg == "--svchunks-dir" || arg == "--svchunks-pattern")
@@ -1318,7 +1437,7 @@ int parse_args(int argc, char *argv[])
                 chunk_pattern = argv[i];
                 pattern_set = true;
             }
-            chunks_only = true;
+            sv_chunks = true;
             continue;
         }
         if (arg == "-j")
@@ -1342,9 +1461,9 @@ int parse_args(int argc, char *argv[])
             continue;
         }
     } // for
-    if (gather_only && chunks_only)
+    if (gather_only && (sv_chunks || bv_chunks))
     {
-        std::cerr << "Choose either --gather or --svchunks\n";
+        std::cerr << "Choose either --gather or the chunk tests\n";
         return 1;
     }
     if (chunk_directory.empty() && pattern_set)
@@ -1409,14 +1528,20 @@ int main(int argc, char *argv[])
         cout << endl;
 
 
-        if (!gather_only)
+        const bool all_tests = !gather_only && !bv_chunks && !sv_chunks;
+        if (all_tests || bv_chunks)
+        {
+            chunk_test::RunBitVector<pool_mutex_type>("mutex");
+            chunk_test::RunBitVector<pool_spin_type>("spin");
+        }
+        if (all_tests || sv_chunks)
         {
             chunk_test::Run<pool_mutex_type>("mutex");
             chunk_test::Run<pool_spin_type>("spin");
-            if (chunks_only)
-            {
-                return 0;
-            }
+        }
+        if (bv_chunks || sv_chunks)
+        {
+            return 0;
         }
         TestAutomaticXorPlan();
         TestParallelSV_SerialGather<pool_spin_type>("L8 rotating donors (spin)", false, 64, 1);
