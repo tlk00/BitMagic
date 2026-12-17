@@ -52,6 +52,7 @@ For more information please visit:  http://bitmagic.io
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -920,14 +921,14 @@ void CheckBitVectorRange(const bvect& source, const unsigned char* blob,
     assert(indexed == expected);
 }
 
-/** Require a usable forward jump in the data @p chunk of @p source.
-    Check every jump against the chunk's byte interval [@p begin, @p end)
-    in the assembled @p blob and read at its target using the matching @p index.
+/** Require a usable forward jump in the data @p chunk. Check each jump
+    in @p index against the plane-relative byte interval [@p begin, @p end)
+    and call @p visit with the first bit of each target block.
 */
-void CheckChunkBookmarks(const bvect& source, const unsigned char* blob,
-                         const bm::deserialization_index<bvect>& index,
+template<class Visitor>
+void CheckChunkBookmarks(const bm::deserialization_index<bvect>& index,
                          const bm::bv_serialization_chunk& chunk,
-                         size_t begin, size_t end)
+                         size_t begin, size_t end, Visitor visit)
 {
     using Block = bvect::block_idx_type;
     const Block first = Block(chunk.sb_from) * bm::set_sub_array_size;
@@ -942,8 +943,7 @@ void CheckChunkBookmarks(const bvect& source, const unsigned char* blob,
         assert(first <= start && start < target && target <= limit);
         assert(index.find_bookmark(start, marker, marker_pos) && marker == start);
         assert(begin <= marker_pos && marker_pos < target_pos && target_pos < end);
-        const auto bit = bvect::size_type(target) * bm::gap_max_bits;
-        CheckBitVectorRange(source, blob, index, bit + 3, bit + bm::set_block_mask - 3);
+        visit(bvect::size_type(target) * bm::gap_max_bits);
         ++jumps;
         limit = target - 1;
     } // while target
@@ -1054,8 +1054,12 @@ void CheckBitVector(Pool& pool, bool dense)
             const auto& chunk = chunks[i];
             if (dense && chunk.type == Kind::superblock)
             {
-                CheckChunkBookmarks(source, blob.data(), index, chunk,
-                                    offset, offset + parts[i].size());
+                CheckChunkBookmarks(index, chunk, offset, offset + parts[i].size(),
+                    [&](bvect::size_type bit)
+                    {
+                        CheckBitVectorRange(source, blob.data(), index,
+                                            bit + 3, bit + bm::set_block_mask - 3);
+                    });
             }
             offset += parts[i].size();
             if (!chunk.is_first())
@@ -1180,6 +1184,232 @@ void CheckVector(SVect& source, Pool& pool, bool xor_enabled = true)
     settings.set_compression_level(0);
     settings.set_xor_ref(!xor_enabled);
     CheckRAM(source, plan, pool);
+}
+
+/** Check values and NULLs of @p source in the inclusive range [@p from, @p to].
+    Read the assembled @p blob with and without its @p index. A contiguous
+    mask also exercises bookmark seeks through the individual plane indexes.
+*/
+template<class SVect>
+void CheckSparseRange(const SVect& source, const unsigned char* blob,
+                      bm::sparse_vector_deserialization_index<bvect>& index,
+                      bvect::size_type from, bvect::size_type to)
+{
+    auto check = [&](SVect& restored)
+    {
+        sparse_serial_test::Sync(restored);
+        assert(restored.size() == source.size());
+        unsigned counts[2] = {};
+        for (auto i = from; i <= to; ++i)
+        {
+            unsigned expected, actual;
+            const bool present = source.try_get(i, expected);
+            assert(restored.try_get(i, actual) == present);
+            if (present)
+            {
+                assert(actual == expected);
+                counts[0] += expected & 1u;
+                counts[1] += (expected >> 1) & 1u;
+            }
+        } // for i
+        // No extra values outside the range. RSC retains its full NULL map.
+        for (unsigned p = 0; p < 2; ++p)
+        {
+            const auto* plane = restored.get_slice(p);
+            assert((plane ? plane->count() : 0) == counts[p]);
+        } // for p
+    };
+    SVect restored(bm::use_null);
+    bm::sparse_vector_deserializer<SVect> reader;
+    reader.deserialize_range(restored, blob, from, to);
+    check(restored);
+    reader.set_deserialization_index(&index);
+    reader.set_deserialization_index_use(true);
+    reader.deserialize_range(restored, blob, from, to);
+    check(restored);
+    bvect mask;
+    mask.set_range(from, to);
+    reader.deserialize(restored, blob, mask);
+    check(restored);
+}
+
+/** Encode the NULL bitmap @p bits independently at @p level. As the last
+    XOR row it has no later donor. Keep the XOR header and four-block interval
+    so the returned bytes can be compared directly with the assembled plane.
+*/
+std::vector<unsigned char> EncodeNullPlane(const bvect& bits, unsigned level)
+{
+    bm::bv_ref_vector<bvect> refs;
+    refs.add(&bits, 0);
+    bm::xor_sim_model<bvect> model;
+    bm::serializer<bvect> writer;
+    writer.set_compression_level(level);
+    writer.set_bookmarks(true, 4);
+    writer.set_ref_vectors(&refs);
+    assert(writer.compute_sim_model(model, refs, bm::xor_sim_params()));
+    writer.set_sim_model(&model);
+    return serialization_chunk_test::Concatenate(bits, writer);
+}
+
+/** Serialize the synchronized two-plane @p source on @p pool. Check the
+    independent L10 NULL preset, XOR references, and all intra-chunk jumps.
+    RSC value planes use packed ranks, while NULL uses logical positions.
+*/
+template<class SVect, class Pool>
+void CheckSparseBookmarks(const SVect& source, Pool& pool)
+{
+    using Builder = bm::sv_serialization_plan_builder<SVect>;
+    using Size = bvect::size_type;
+    const unsigned null_row = unsigned(source.get_bmatrix().get_null_idx());
+    const auto& nulls = *source.get_null_bvector();
+    const auto expected_null = EncodeNullPlane(nulls, 10);
+    assert(expected_null != EncodeNullPlane(nulls, 6));
+    assert(expected_null != EncodeNullPlane(nulls, 8));
+    for (unsigned level : {6u, 8u, 10u})
+    {
+        bm::sparse_vector_serializer<SVect> settings;
+        settings.set_compression_level(level);
+        settings.set_null_compression_level(10);
+        settings.set_bookmarks(true, 4);
+        settings.set_xor_ref(true);
+        bm::sv_serialization_plan<SVect> plan(source, settings);
+        Builder builder(plan);
+        typename Builder::task_batch batch;
+        assert(builder.build_plan(batch, ~0u));
+        ReverseBatch reverse(batch);
+        Execute(pool, reverse);
+        Buffer result;
+        bm::sv_serialization_buffer<SVect> out(result);
+        bm::sv_serialization_assembler<SVect> assembly(plan);
+        assert(assembly.begin(out) && batch.append_to(assembly, out));
+        assert(assembly.finalize(out));
+
+        const auto* blob = result.data();
+        bm::sparse_vector_deserializer<SVect> reader;
+        bm::sparse_vector_deserialization_index<bvect> index;
+        reader.construct_deserialization_index(index, blob);
+        assert(index.plane_offset(0) && index.plane_offset(1));
+        const size_t pos = index.plane_offset(null_row);
+        assert(pos && pos + expected_null.size() <= result.size());
+        assert(index.plane_serialized_size(null_row) == expected_null.size());
+        assert(!std::memcmp(blob + pos, expected_null.data(), expected_null.size()));
+        // Locate exact XOR references in plane zero by parsing complete records.
+        const auto* plane = blob + index.plane_offset(0);
+        std::set<size_t> references;
+        bm::serialization_opcode_collector<bvect> collector;
+        bm::serialization_opcode_profile profile;
+        collector.add_blob(plane, index.plane_serialized_size(0), profile,
+            [&](const unsigned char* record, size_t)
+            {
+                if (*record == bm::set_block_ref_eq)
+                {
+                    references.insert(size_t(record - plane));
+                }
+            });
+        assert(profile.reconciles());
+
+        // Deduplicate ranges shared by matching planes. Each row's index
+        // starts at byte zero of that plane, independently of its file offset.
+        std::set<Size> starts;
+        size_t offset = 0;
+        unsigned data_chunks = 0;
+        for (unsigned i = 0; i < batch.size(); ++i)
+        {
+            const auto& task = batch.chunk(i);
+            const auto& chunk = task.bv_chunk;
+            const auto* row = index.get_row(task.plane);
+            assert(row);
+            auto logical = [&](Size bit)
+            {
+                if constexpr (bm::is_rsc_sparse_vector<SVect>::value)
+                {
+                    if (task.plane != null_row)
+                    {
+                        Size id;
+                        assert(source.find_rank(bit + 1, id));
+                        return id;
+                    }
+                }
+                return bit;
+            };
+            if (!chunk.is_first())
+            {
+                const Size boundary = logical(Size(chunk.sb_from) * bm::set_sub_total_bits);
+                starts.insert(boundary - 128);
+            }
+            if (chunk.type == bm::bv_serialization_chunk::chunk_type::superblock)
+            {
+                if (!task.plane)
+                {
+                    const auto it = references.lower_bound(offset);
+                    assert(it != references.end() && *it < offset + batch.length(i));
+                }
+                CheckChunkBookmarks(*row, chunk, offset, offset + batch.length(i),
+                    [&](Size bit) { starts.insert(logical(bit)); });
+                ++data_chunks;
+            }
+            offset += batch.length(i);
+            if (chunk.last)
+            {
+                assert(offset == row->serialized_size() && data_chunks == 2);
+                offset = 0;
+                data_chunks = 0;
+            }
+        } // for i
+        for (Size from : starts)
+        {
+            assert(from + 256 < source.size());
+            CheckSparseRange(source, blob, index, from, from + 256);
+        } // for from
+    } // for level
+}
+
+/** Build matching nullable and rank-compressed fixtures for @p pool.
+    A long run of present zeros keeps both packed value chunks populated.
+    Duplicate only some blocks so even the XOR-coded plane has room for jumps.
+*/
+template<class Pool>
+void RunSparseBookmarks(Pool& pool)
+{
+    using Size = bvect::size_type;
+    constexpr Size base = sizeof(Size) == 8 ? Size(1ull << 32) : 0;
+    constexpr Size boundary = base + bm::set_sub_total_bits;
+    constexpr unsigned width = 7 * bm::gap_max_bits;
+    sparse_vector_u32 values(bm::use_null);
+    values.resize(boundary + width);
+    values.get_null_bvector()->set_range(base, boundary - width - 1);
+    std::mt19937 random(713);
+    for (unsigned i = 0; i < 2 * width; ++i)
+    {
+        const unsigned block = i / bm::gap_max_bits;
+        const auto r = random();
+        // A periodic NULL block distinguishes L10 from the L6 value preset.
+        if (block == 0 ? i % 17 >= 8 : r % 32 == 0)
+        {
+            continue;
+        }
+        unsigned value = unsigned((r >> 8) & 31u);
+        if (value > 3)
+        {
+            value = 0;
+        }
+        if (block % 7 < 3 && value)
+        {
+            value = 3;
+        }
+        values.set(boundary - width + i, value);
+    } // for i
+    values.set(boundary - 1, 1);
+    values.set_null(boundary);
+    values.set(boundary + 1, 3);
+    values.set(values.size() - 1, 3);
+    values.optimize();
+    RSC ranks;
+    ranks.load_from(values);
+    ranks.optimize();
+    ranks.sync();
+    CheckSparseBookmarks(values, pool);
+    CheckSparseBookmarks(ranks, pool);
 }
 
 /** Exercise a failed middle task on @p pool. Nothing from the partially
@@ -1382,6 +1612,7 @@ void Run(const char* label)
     runs.get_bmatrix().get_row(0)->set_range(base + span - 9, base + 4 * span + 3);
     runs.optimize();
     CheckVector(runs, pool, false);
+    RunSparseBookmarks(pool);
 
     // Three identical groups of planes plus irregular NULLs. The serializer
     // prepares a single internal model before any tasks are submitted.

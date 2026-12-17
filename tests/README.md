@@ -23,10 +23,21 @@ The bit-vector test covers long ZERO and FULL runs at compression levels 6,
 the results in plan order, it compares ordinary and indexed range reads
 across every chunk boundary with the original vector.
 
-The denser fixture requests bookmarks every four blocks at all three levels.
+The denser bit-vector fixture requests bookmarks every four blocks at all three levels.
 It requires at least one usable forward jump in each data chunk, checks that
 the marker and target stay in the same chunk, and reads at each target.
 The 64-bit build also crosses the boundary at bit 2^32.
+
+The `--svchunks` tests include nullable `sparse_vector` and `rsc_sparse_vector`
+fixtures at levels 6, 8 and 10. Both value planes and the NULL plane must have
+usable bookmark jumps in each data chunk. The tests verify that the XOR filter
+references matching blocks in both chunks of the first value plane. They also
+compare the NULL plane with an independent level 10 encoding.
+
+Range reads and indexed mask reads check values and NULLs at bookmark targets
+and across chunk boundaries. For RSC, the test converts packed value positions
+back to logical positions before reading. The NULL plane already uses logical
+positions.
 
 ```sh
 ./tests/test_threads/ptest --bvchunks -j 4
@@ -228,8 +239,8 @@ The standalone targets are `bm_debug_allocator_test`,
 `bm_serial_compression_levels`, `bm_serial_gap_normalization`,
 `bm_serial_opcode_registry`, and `bm_serial_released_compat`.
 Build the registered regression targets, `bmptest` and `bmptest64` before
-running CTest. The `parallel_bv_chunks`, `parallel_bv_chunks64` and
-`parallel_sv_chunks` tests use RAM only.
+running CTest. The `parallel_bv_chunks`, `parallel_bv_chunks64`,
+`parallel_sv_chunks` and `parallel_sv_chunks64` tests use RAM only.
 
 ```sh
 ctest --test-dir /tmp/bm-tests --output-on-failure
