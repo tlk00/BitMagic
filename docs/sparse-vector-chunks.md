@@ -78,6 +78,67 @@ assembly. Tasks may be encoded in any order with independently initialized
 workers. Append once per task in ascending ordinal order. Buffer storage can
 be reused immediately after append. The API schedules no threads.
 
+## Using a thread pool
+
+Include `bmsparsevec_parallel.h` and `bmthreadpool.h` to execute a prepared
+plan on a dedicated `bm::thread_pool`. With `settings.set_xor_ref(true)`, the
+serializer searches for matching planes while preparing the plan. Workers
+share the resulting read-only model. Each thread reuses a private serializer
+and copies the plan's settings before encoding each chunk.
+
+```cpp
+template<class SV, class Pool, class OUT>
+bool write_parallel(const bm::sv_serialization_plan<SV>& plan,
+                    Pool& pool, OUT& out)
+{
+    using Builder = bm::sv_serialization_plan_builder<SV>;
+    Builder builder(plan);
+    typename Builder::task_batch batch;
+    bm::sv_serialization_assembler<SV> assembly(plan);
+    if (!assembly.begin(out))
+    {
+        return false;
+    }
+    while (builder.build_plan(batch, 8))
+    {
+        try
+        {
+            bm::thread_pool_executor<Pool>::run(pool, batch, true);
+        }
+        catch (...)
+        {
+            // A submission failure can leave earlier tasks in the pool.
+            pool.set_stop_mode(Pool::stop_when_done);
+            pool.join();
+            throw;
+        }
+        if (!batch.append_to(assembly, out))
+        {
+            return false;
+        }
+    } // while batch
+    return assembly.finalize(out);
+}
+```
+
+The example keeps at most eight chunk results in the batch. The caller writes
+them in order as soon as that batch finishes. `append_to()` checks every
+task before writing the first result. Discard the incomplete record on failure.
+Call `finish()` on a stream after successful finalization.
+
+Use at least one worker. Keep the pool running and the batch alive until
+every submitted task has finished. If submission itself throws, drain the
+already queued jobs before destroying the batch. See `chunk_test::Execute()`
+in [ptest.cpp](../tests/test_threads/ptest.cpp) for a dedicated-pool example.
+
+For separate files or external storage, pass a thread-safe callback to
+`builder.build_plan(batch, 8, save)`. Each worker calls `save(chunk, bytes)`
+with a temporary buffer. Consume the bytes before returning and return
+`true` on success. The batch retains only descriptors and lengths for the
+results. Check `batch.success()` before using `batch.chunk(i)` and
+`batch.length(i)`. The file example in `chunk_test::CheckFiles()` names
+each part by its ordinal and enumerates the same plan again to merge the files.
+
 ## Assembly protocol
 
 Use one assembler per record and the same channel throughout. A channel

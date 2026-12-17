@@ -23,6 +23,12 @@ For more information please visit:  http://bitmagic.io
 */
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
+#include <iterator>
+#include <utility>
+#include <vector>
+#include "bmtask.h"
 #include "bmsparsevec_serial.h"
 
 namespace bm
@@ -238,148 +244,166 @@ unsigned compute_sim_matrix_plan_builder<BV>::automatic_task_width(size_type ref
 
 
 
-/**
-    Parallel plan builder for succinct sparse vector serialization
-
-    @sa sparse_vector_serializer
+/** Prepare bounded batches of independent sparse-vector encoding tasks.
     @ingroup bmtasks
- */
-template<typename SV>
+    The plan owns the prepared XOR model and metadata. Keep it and its
+    borrowed inputs alive and immutable through execution and assembly.
+    Only the caller advances the cursor and assembles results in plan order.
+    Each executor thread reuses a private serializer across tasks.
+    @sa bm::sv_serialization_plan, bm::sv_serialization_assembler
+*/
+template<class SVect>
 class sv_serialization_plan_builder
 {
 public:
-    typedef SV                                       sparse_vector_type;
-    typedef typename SV::bvector_type                bvector_type;
-    typedef typename SV::size_type                   size_type;
-    typedef typename bvector_type::allocator_type    allocator_type;
-    typedef bm::bv_ref_vector<bvector_type>          bv_ref_vector_type;
-    typedef bm::xor_sim_model<bvector_type>          xor_sim_model_type;
+    using plan_type = bm::sv_serialization_plan<SVect>;
+    using chunk_type = bm::sv_serialization_chunk;
+    using buffer_type = typename plan_type::buffer_type;
+    using allocator_type = typename SVect::bvector_type::allocator_type;
 
+    /// Concurrent consumer. Return true after consuming the borrowed bytes.
+    using sink_type = std::function<bool(const chunk_type&, const buffer_type&)>;
 
-    struct serialization_params
+    /** One result slot per task in assembly order. Do not move, modify,
+        rebuild or destroy this batch while an executor holds its tasks.
+        Read results only after successful completion and before reuse.
+    */
+    class task_batch : public bm::task_batch<allocator_type>
     {
-        serialization_params()
-        : sb_bookmarks_(false),
-          sb_range_(0),
-          compression_level_(bm::set_compression_default),
-          bv_ref_ptr_(0), sim_model_ptr_(0)
-        {}
+    public:
+        /// Create an empty batch with no results.
+        task_batch() = default;
+        task_batch(const task_batch&) = delete;
+        task_batch& operator=(const task_batch&) = delete;
 
-        bool            sb_bookmarks_; ///< Bookmarks flag
-        unsigned        sb_range_;     ///< Desired bookmarks interval
-        unsigned        compression_level_;
+        /// Return the planned descriptor at batch-local index @p i.
+        const chunk_type& chunk(unsigned i) const { return chunks_[i]; }
 
-        const bv_ref_vector_type*   bv_ref_ptr_;
-        const xor_sim_model_type*   sim_model_ptr_;
+        /// Return encoded bytes at @p i in RAM mode only.
+        const buffer_type& buffer(unsigned i) const { return buffers_.at(i); }
+
+        /// Return the encoded length at @p i in either storage mode.
+        size_t length(unsigned i) const { return lengths_[i]; }
+
+        /// Return true if every task completed without an encoding or sink error.
+        bool success() const BMNOEXCEPT;
+
+        /** Check the entire RAM batch before appending it to @p out with
+            @p assembly. Return false for external storage, incomplete or
+            failed tasks, or failed output. Abandon a failed assembly.
+        */
+        template<class OUT>
+        bool append_to(bm::sv_serialization_assembler<SVect>& assembly, OUT& out) const;
+
+    private:
+        friend class sv_serialization_plan_builder<SVect>;
+
+        /// Encode slot @p i. Return zero on success or nonzero on sink failure.
+        int encode(unsigned i);
+
+        const plan_type* plan_ = nullptr; ///< Borrowed by all tasks in this batch.
+        std::vector<chunk_type> chunks_; ///< Ordered descriptors.
+        std::vector<buffer_type> buffers_; ///< Reusable RAM outputs, empty with a sink.
+        std::vector<size_t> lengths_; ///< Actual sizes, published on completion.
+        sink_type sink_; ///< Optional external consumer shared by the workers.
     };
 
-    struct task_batch : public bm::task_batch<allocator_type>
-    {
-        typedef bm::task_batch<allocator_type>          parent_type;
-        typedef typename parent_type::task_vector_type  task_vector_type;
+    /// Start enumerating @p plan. The builder and each batch borrow it independently.
+    explicit sv_serialization_plan_builder(const plan_type& plan)
+        : plan_(plan), cursor_(plan) {}
 
-        serialization_params s_params;
-    };
+    /// Restart at the first chunk of the same immutable plan.
+    void reset() BMNOEXCEPT { cursor_.reset(); }
 
-public:
-    sv_serialization_plan_builder()
-    {}
+    /** Replace the idle @p batch with up to @p max_chunks tasks (positive).
+        Return the number prepared, or zero at the end. Repeated calls resume
+        the same plan. An optional thread-safe @p sink receives the descriptor
+        and bytes on the executor thread, in arbitrary order. It must consume
+        the data before returning. In this mode only lengths are retained.
+    */
+    unsigned build_plan(task_batch& batch, unsigned max_chunks, sink_type sink = {});
 
-    void set_bookmarks(bool enable, unsigned bm_interval = 256) BMNOEXCEPT
-        { s_params_.sb_bookmarks_ = enable; s_params_.sb_range_ = bm_interval; }
-
-    void set_xor_ref(const bv_ref_vector_type* bv_ref_ptr) BMNOEXCEPT
-        {  s_params_.bv_ref_ptr_ = bv_ref_ptr; }
-
-    void set_sim_model(const xor_sim_model_type* sim_model) BMNOEXCEPT
-        { s_params_.sim_model_ptr_ = sim_model; }
-
-
-    void build_plan(task_batch& batch,
-                    sparse_vector_serial_layout<SV>&  sv_layout,
-                    const sparse_vector_type& sv)
-    {
-        typename task_batch::task_vector_type& tv = batch.get_task_vector();
-        unsigned planes = sv.stored_slices();
-        tv.reserve(planes + 1); // +1 for finalization task
-
-        batch.s_params = s_params_;
-
-        for (unsigned i = 0; i < planes; ++i)
-        {
-            typename SV::bvector_type_const_ptr bv = sv.get_slice(i);
-            if (!bv)  // empty plane
-            {
-                sv_layout.set_plane(i, 0, 0);
-                continue;
-            }
-            unsigned bv_idx = (unsigned)s_params_.bv_ref_ptr_->find_bv(bv);
-            BM_ASSERT(bv_idx != s_params_.bv_ref_ptr_->not_found());
-
-            bm::task_function_t task(
-                [bv_idx, &sv_layout] (void* /*argp*/) {
-                    //TODO: full implementation
-                    BM_ASSERT(0);
-                    return 0;
-            });
-
-            bm::task_descr& tdescr = tv.add();
-            tdescr.init(task, (void*)&tdescr);
-
-//            tdescr.ret = (void*)&sv_layout;
-
-            if (s_params_.bv_ref_ptr_)
-            {
-                BM_ASSERT(batch.s_params.sim_model_ptr_);
-                /*
-                tdescr.payload0.u32 =
-                    (unsigned)s_params_.bv_ref_ptr_->find_bv(bv);
-                BM_ASSERT(tdescr.payload0.u32
-                          != s_params_.bv_ref_ptr_->not_found());
-                */
-            }
-            else
-            {
-                // ref vector not set: see set_xor_ref()
-                BM_ASSERT(!batch.s_params.sim_model_ptr_);
-            }
-
-        } // for i
-
-        // Add barrier task at the end to finalize the compression
-        bm::task_function_t task_final(
-            [&sv_layout] (void* /*argp*/) {
-                //TODO: full implementation
-                BM_ASSERT(0);
-                return 0;
-        });
-
-        bm::task_descr& tdescr = tv.add();
-        tdescr.init(task_final, (void*)&tdescr);
-        tdescr.flags = bm::task_descr::barrier_ok;
-        //tdescr.ret = (void*)&sv_layout;
-    }
-protected:
-    /// Task execution Entry Point
-    /// @internal
-    static void* task_run(void* argp)
-    {
-        if (!argp)
-            return 0;
-        //TODO: full implementation
-        return 0;
-    }
-
-    static void* task_run_final(void* argp)
-    {
-        if (!argp)
-            return 0;
-        //TODO: full implementation
-        return 0;
-    }
-protected:
-    serialization_params s_params_;
+private:
+    const plan_type& plan_; ///< Immutable settings and inputs.
+    bm::sv_serialization_planner<SVect> cursor_; ///< Next chunk to schedule.
 };
+
+template<class SVect>
+unsigned sv_serialization_plan_builder<SVect>::build_plan(
+    task_batch& batch, unsigned max_chunks, sink_type sink)
+{
+    bm::serialization_require(max_chunks != 0);
+    auto& tasks = batch.get_task_vector();
+    tasks.clear();
+    batch.plan_ = &plan_;
+    batch.sink_ = std::move(sink);
+    batch.chunks_.clear();
+    const unsigned count = unsigned(cursor_.build_plan(
+        std::back_inserter(batch.chunks_), max_chunks));
+    batch.lengths_.assign(count, 0);
+    batch.buffers_.resize(batch.sink_ ? 0 : count);
+    tasks.reserve(count);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        tasks.emplace_back([&batch, i](void*) { return batch.encode(i); });
+    } // for i
+    return count;
+}
+
+template<class SVect>
+int sv_serialization_plan_builder<SVect>::task_batch::encode(unsigned i)
+{
+    // Pool threads can service unrelated plans successively. Refresh settings
+    // on every task while retaining the codec workspace on the executing thread.
+    thread_local typename plan_type::serializer_type worker;
+    thread_local buffer_type scratch;
+    plan_->init_worker(worker);
+    auto& bytes = sink_ ? scratch : buffers_[i];
+    worker.serialize_chunk(*plan_, chunks_[i], bytes);
+    if (sink_ && !sink_(chunks_[i], bytes))
+    {
+        return -1;
+    }
+    lengths_[i] = bytes.size();
+    return 0;
+}
+
+template<class SVect>
+bool sv_serialization_plan_builder<SVect>::task_batch::success() const BMNOEXCEPT
+{
+    const auto& tasks = this->get_task_vector();
+    if (tasks.size() != chunks_.size())
+    {
+        return false;
+    }
+    for (const auto& task : tasks)
+    {
+        if (!task.done.load(std::memory_order_acquire) || task.err_code)
+        {
+            return false;
+        }
+    } // for task
+    return true;
+}
+
+template<class SVect>
+template<class OUT>
+bool sv_serialization_plan_builder<SVect>::task_batch::append_to(
+    bm::sv_serialization_assembler<SVect>& assembly, OUT& out) const
+{
+    if (sink_ || !success())
+    {
+        return false;
+    }
+    for (unsigned i = 0; i < chunks_.size(); ++i)
+    {
+        if (!assembly.append(out, chunks_[i], buffers_[i]))
+        {
+            return false;
+        }
+    } // for i
+    return true;
+}
 
 
 } // namespace bm

@@ -30,6 +30,8 @@ For more information please visit:  http://bitmagic.io
 #include <stdlib.h>
 #undef NDEBUG
 #include <cassert>
+#undef BM_ASSERT
+#define BM_ASSERT assert
 #include <time.h>
 #include <math.h>
 #include <string.h>
@@ -44,6 +46,15 @@ For more information please visit:  http://bitmagic.io
 #include <mutex>
 
 #include <functional>
+#include <charconv>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
 
 #include <bm.h>
 #include <bmalgo.h>
@@ -62,18 +73,23 @@ For more information please visit:  http://bitmagic.io
 #include <bmalgo_similarity.h>
 #include <bmsparsevec_util.h>
 #include <bmsparsevec_compr.h>
+#include <bmsparsevec_float.h>
+#include <bmsparsevec_float_serial.h>
 #include <bmstrsparsevec.h>
+#include <bmfio.h>
 #include <bmtimer.h>
 #include <bmtask.h>
 #include <bmsparsevec_parallel.h>
 #include <bmthreadpool.h>
 
+// The shared index and round-trip checks use the full stress workload here.
+static constexpr bool is_fast = false;
+#include "../common/sparse_serial_chunk_tests.h"
+
 using namespace bm;
 using namespace std;
 
 #include <limits.h>
-
-#include <vector>
 
 // ----------------------------------------------------
 // Globals
@@ -81,6 +97,9 @@ using namespace std;
 
 unsigned                                num_threads = 4;
 bool                                    gather_only = false;
+bool                                    chunks_only = false;
+std::filesystem::path                   chunk_directory;
+std::string                             chunk_pattern = "test_chunk_###.bm.tmp";
 
 bm::chrono_taker<>::duration_map_type     timing_map;
 
@@ -547,7 +566,6 @@ void TestParallelSV_Serial(const char* test_label,
         sparse_vector_u32 sv1o, sv2o, sv3o(bm::use_null), sv4o(bm::use_null);
 
         bm::sparse_vector_serial_layout<sparse_vector_u32> sv_lay1, sv_lay2, sv_lay3, sv_lay4;
-        bm::sparse_vector_serial_layout<sparse_vector_u32> sv_lay1p, sv_lay2p, sv_lay3p, sv_lay4p;
 
         typedef PoolType pool_type;
 
@@ -624,17 +642,6 @@ void TestParallelSV_Serial(const char* test_label,
             if (serialize)
             {
                 sv_serializer.set_sim_model(&sim_model);
-
-                bm::sv_serialization_plan_builder<sparse_vector_u32> sbuilder;
-                sbuilder.set_xor_ref(&bv_ref);
-                sbuilder.set_sim_model(&sim_model);
-
-                /*
-                {
-                    bm::sv_serialization_plan_builder<sparse_vector_u32>::task_batch tbatch;
-                    sbuilder.build_plan(tbatch, sv_lay1p, sv1i);
-                }
-                */
 
                 sv_serializer.serialize(sv1i, sv_lay1);
                 {
@@ -841,21 +848,442 @@ void TestParallelSV_Optimize(const char* test_label)
     cout << " ----------------------------- TestParallelSV_Optimize() OK" << endl;
 }
 
+namespace chunk_test
+{
+namespace fs = std::filesystem;
+using RSC = rsc_sparse_vector_u32;
+using Plan = bm::sv_serialization_plan<RSC>;
+using Buffer = Plan::buffer_type;
+using Chunk = bm::sv_serialization_chunk;
+
+/** Submit @p batch to the running @p pool and wait for completion.
+    If submission itself fails, drain any already queued pointers before
+    unwinding the caller's batch and its borrowed inputs.
+*/
+template<class Pool>
+void Execute(Pool& pool, bm::task_batch_base& batch)
+{
+    try
+    {
+        bm::thread_pool_executor<Pool>::run(pool, batch, true);
+    }
+    catch (...)
+    {
+        pool.set_stop_mode(Pool::stop_when_done);
+        pool.join();
+        throw;
+    }
+}
+
+/** Submit a batch in reverse order without moving any task or result. */
+class ReverseBatch : public bm::task_batch_base
+{
+public:
+    /// Borrow @p batch until all the submitted tasks have completed.
+    explicit ReverseBatch(bm::task_batch_base& batch) : batch_(batch) {}
+    /// Return the number of tasks in the original batch.
+    size_type size() const override { return batch_.size(); }
+    /// Return the descriptor at reverse index @p i.
+    bm::task_descr* get_task(size_type i) override
+        { return batch_.get_task(size() - 1 - i); }
+private:
+    bm::task_batch_base& batch_; ///< Original batch in assembly order.
+};
+
+/** Check the same @p plan with a direct sequential encoder and the running
+    @p pool. Vary batch sizes and submission order, then validate indexed and
+    ordinary reads against @p source. Return the assembled reference bytes.
+*/
+template<class SVect, class Pool>
+Buffer CheckRAM(const SVect& source, const bm::sv_serialization_plan<SVect>& plan,
+                Pool& pool)
+{
+    using Builder = bm::sv_serialization_plan_builder<SVect>;
+    using Assembly = bm::sv_serialization_assembler<SVect>;
+    Buffer reference;
+    bm::sv_serialization_buffer<SVect> seq(reference);
+    Assembly baseline(plan);
+    bm::sv_serialization_planner<SVect> cursor(plan);
+    typename Builder::plan_type::serializer_type worker;
+    plan.init_worker(worker);
+    Chunk chunk;
+    Buffer bytes;
+    unsigned count = 0;
+    assert(baseline.begin(seq));
+    while (cursor.next(chunk))
+    {
+        worker.serialize_chunk(plan, chunk, bytes);
+        assert(baseline.append(seq, chunk, bytes));
+        ++count;
+    } // while cursor
+    assert(baseline.finalize(seq));
+
+    Builder builder(plan);
+    typename Builder::task_batch batch;
+    Buffer result;
+    for (unsigned limit : {1u, 3u, 8u, ~0u})
+    {
+        builder.reset();
+        result.resize(0);
+        bm::sv_serialization_buffer<SVect> out(result);
+        Assembly assembly(plan);
+        assert(assembly.begin(out));
+        unsigned ordinal = 0;
+        while (builder.build_plan(batch, limit))
+        {
+            assert(!batch.success() && batch.size() <= limit);
+            if (limit == 3)
+            {
+                bm::run_task_batch(batch);
+            }
+            else if (limit == 8)
+            {
+                ReverseBatch reverse(batch);
+                Execute(pool, reverse);
+            }
+            else
+            {
+                Execute(pool, batch);
+            }
+            assert(batch.success());
+            for (unsigned i = 0; i < batch.size(); ++i)
+            {
+                assert(batch.chunk(i).ordinal == ordinal);
+                assert(batch.length(i) == batch.buffer(i).size());
+                assert(batch.length(i) <= batch.chunk(i).max_serialize_mem());
+                ++ordinal;
+            } // for i
+            assert(batch.append_to(assembly, out));
+        } // while batch
+        assert(ordinal == count && assembly.finalize(out));
+        assert(result.size() == reference.size());
+        assert(!std::memcmp(result.data(), reference.data(), reference.size()));
+    } // for limit
+    sparse_chunk_test::Read(source, result.data(), result.size(), nullptr);
+    return result;
+}
+
+/** Exercise internal XOR and independent NULL settings for @p source on
+    the same running @p pool. Toggle @p xor_enabled between successive plans.
+*/
+template<class SVect, class Pool>
+void CheckVector(SVect& source, Pool& pool, bool xor_enabled = true)
+{
+    using VectorPlan = bm::sv_serialization_plan<SVect>;
+    sparse_serial_test::Sync(source);
+    typename VectorPlan::serializer_type settings;
+    settings.set_compression_level(xor_enabled ? 8 : 6);
+    settings.set_null_compression_level(10);
+    settings.set_bookmarks(!xor_enabled, 4);
+    settings.set_xor_ref(xor_enabled);
+    VectorPlan plan(source, settings);
+    settings.set_compression_level(0);
+    settings.set_xor_ref(!xor_enabled);
+    CheckRAM(source, plan, pool);
+}
+
+/** Exercise a failed middle task on @p pool. Nothing from the partially
+    successful batch for @p plan may reach the destination.
+*/
+template<class Pool>
+void CheckFailure(const Plan& plan, Pool& pool)
+{
+    using Builder = bm::sv_serialization_plan_builder<RSC>;
+    Builder builder(plan);
+    Builder::task_batch batch;
+    assert(builder.build_plan(batch, 3) == 3);
+    batch.get_task(1)->func = [](void*) -> int
+    {
+        throw std::runtime_error("Injected worker failure");
+    };
+    Execute(pool, batch);
+    assert(!batch.success() && batch.get_task(1)->err_code != 0);
+    Buffer bytes;
+    bm::sv_serialization_buffer<RSC> out(bytes);
+    bm::sv_serialization_assembler<RSC> assembly(plan);
+    assert(assembly.begin(out));
+    const size_t start = out.size();
+    assert(!batch.append_to(assembly, out) && out.size() == start);
+    builder.reset();
+    assert(builder.build_plan(batch, 3) == 3);
+    Execute(pool, batch);
+    assert(batch.append_to(assembly, out));
+}
+
+/** Own only a newly created child of the requested output directory.
+    All streams and tasks must finish before this guard goes out of scope.
+*/
+class ChunkDirectory
+{
+public:
+    /// Create an exclusive working directory under the existing @p parent.
+    explicit ChunkDirectory(const fs::path& parent);
+    ChunkDirectory(const ChunkDirectory&) = delete;
+    ChunkDirectory& operator=(const ChunkDirectory&) = delete;
+
+    /// Remove the merged record and any outstanding parts, including on error.
+    ~ChunkDirectory();
+
+    /// Return the owned directory. Copy the path to check cleanup after scope exit.
+    const fs::path& path() const { return path_; }
+
+    /// Return the one-based filename for @p chunk using the validated pattern.
+    fs::path part(const Chunk& chunk) const;
+private:
+    fs::path path_; ///< Fresh directory for this invocation only.
+};
+
+ChunkDirectory::ChunkDirectory(const fs::path& parent)
+{
+    path_ = parent / ("bm-ptest-" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(path_))
+    {
+        throw std::runtime_error("Cannot create a fresh ptest directory");
+    }
+}
+
+ChunkDirectory::~ChunkDirectory()
+{
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+    if (ec)
+    {
+        std::cerr << "Cannot remove " << path_ << " (" << ec.message() << ")\n";
+    }
+}
+
+fs::path ChunkDirectory::part(const Chunk& chunk) const
+{
+    std::ostringstream number;
+    number << std::setw(3) << std::setfill('0') << chunk.ordinal + 1;
+    auto name = chunk_pattern;
+    name.replace(name.find("###"), 3, number.str());
+    return path_ / name;
+}
+
+/** Use @p pool to write @p plan into @p files, then merge in plan order.
+    Compare the closed record with @p reference from RAM. With @p fail_write,
+    simulate a rejected part after writing and leave cleanup to the guard.
+*/
+template<class Pool>
+void CheckFiles(const Plan& plan, Pool& pool, const ChunkDirectory& files,
+                const Buffer& reference, bool fail_write)
+{
+    using Builder = bm::sv_serialization_plan_builder<RSC>;
+    Builder builder(plan);
+    Builder::task_batch batch;
+    auto save = [&](const Chunk& chunk, const Buffer& bytes)
+    {
+        std::ofstream file(files.part(chunk), std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        file.close();
+        return file.good() && !(fail_write && chunk.ordinal == 1);
+    };
+    while (builder.build_plan(batch, 4, save))
+    {
+        Execute(pool, batch);
+        if (!batch.success())
+        {
+            if (fail_write && batch.size() > 1 && batch.chunk(1).ordinal == 1 &&
+                batch.get_task(1)->err_code && !batch.length(1) && batch.length(0))
+            {
+                return;
+            }
+            throw std::runtime_error("Failed to write a chunk file");
+        }
+        for (unsigned i = 0; i < batch.size(); ++i)
+        {
+            if (fs::file_size(files.part(batch.chunk(i))) != batch.length(i))
+            {
+                throw std::runtime_error("Incomplete chunk file");
+            }
+        } // for i
+    } // while batch
+    if (fail_write)
+    {
+        throw std::runtime_error("Expected the file sink to reject a chunk");
+    }
+
+    // Enumerate the plan again. No directory scan or retained payloads needed.
+    const auto merged = files.path() / "assembled.bm";
+    std::ofstream file(merged, std::ios::binary);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    bm::streams_encoder out(file);
+    bm::sv_serialization_assembler<RSC> assembly(plan);
+    if (!assembly.begin(out))
+    {
+        throw std::runtime_error("Cannot begin file assembly");
+    }
+    bm::sv_serialization_planner<RSC> cursor(plan);
+    Chunk chunk;
+    Buffer bytes;
+    while (cursor.next(chunk))
+    {
+        const auto path = files.part(chunk);
+        const auto size = fs::file_size(path);
+        if (!size || size > chunk.max_serialize_mem())
+        {
+            throw std::runtime_error("Invalid chunk file size");
+        }
+        bytes.resize(size_t(size), false);
+        std::ifstream part(path, std::ios::binary);
+        part.exceptions(std::ios::failbit | std::ios::badbit);
+        part.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size));
+        part.close();
+        if (!assembly.append(out, chunk, bytes))
+        {
+            throw std::runtime_error("Cannot append chunk file");
+        }
+        fs::remove(path);
+    } // while cursor
+    if (!assembly.finalize(out) || !out.finish())
+    {
+        throw std::runtime_error("Cannot finalize file assembly");
+    }
+    file.close();
+    std::ifstream input(merged, std::ios::binary);
+    input.exceptions(std::ios::failbit | std::ios::badbit);
+    if (fs::file_size(merged) != reference.size())
+    {
+        throw std::runtime_error("File and RAM record lengths differ");
+    }
+    bytes.resize(65536, false);
+    for (size_t pos = 0; pos < reference.size(); )
+    {
+        const size_t count = (std::min)(bytes.size(), reference.size() - pos);
+        input.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(count));
+        if (std::memcmp(bytes.data(), reference.data() + pos, count))
+        {
+            throw std::runtime_error("File and RAM records differ");
+        }
+        pos += count;
+    } // for pos
+}
+
+/** Run the chunk fixtures with one persistent pool. @p label names the lock.
+    Test internal XOR search independently of the external-model fixtures.
+*/
+template<class Pool>
+void Run(const char* label)
+{
+    std::cout << "Parallel sparse-vector chunks (" << label << ")" << std::endl;
+    Pool pool;
+    pool.start(num_threads);
+    sparse_vector_u32 empty;
+    CheckVector(empty, pool, false);
+
+    // A plane spanning multiple chunks with whole FULL and ZERO runs.
+    const bvect::size_type span = bm::set_sub_total_bits;
+    const bvect::size_type base = sizeof(bvect::size_type) == 8 ?
+        bvect::size_type(1ull << 32) : 0;
+    sparse_vector_u32 runs;
+    runs.set(base, 1);
+    runs.set(base + 7 * span + 5, 1);
+    runs.get_bmatrix().get_row(0)->set_range(base + span - 9, base + 4 * span + 3);
+    runs.optimize();
+    CheckVector(runs, pool, false);
+
+    // Three identical groups of planes plus irregular NULLs. The serializer
+    // prepares a single internal model before any tasks are submitted.
+    RSC source;
+    std::mt19937 random(713);
+    auto insert = source.get_back_inserter();
+    for (unsigned i = 0; i < 3 * bm::gap_max_bits; ++i)
+    {
+        // Split the L10 NULL plane across chunks while keeping values packed.
+        if (i == bm::gap_max_bits)
+        {
+            insert.add_null(3 * span);
+        }
+        const auto r = random();
+        if (r % 11 == 0)
+        {
+            insert.add_null();
+        }
+        else
+        {
+            insert.add(unsigned(r & 15u) * 0x111u);
+        }
+    } // for i
+    insert.flush();
+    source.optimize();
+    source.sync();
+    Plan::serializer_type settings;
+    settings.set_compression_level(8);
+    settings.set_null_compression_level(10);
+    settings.set_xor_ref(true);
+    Plan plan(source, settings);
+    const Buffer reference = CheckRAM(source, plan, pool);
+    auto profile = bm::profile_sparse_vector<RSC>(reference.data(), reference.size());
+    assert(profile.reconciles() && profile.opcode[bm::set_block_ref_eq].count);
+    CheckVector(source, pool, false);
+    CheckFailure(plan, pool);
+    if (!chunk_directory.empty())
+    {
+        for (bool fail_write : {true, false})
+        {
+            fs::path directory;
+            {
+                ChunkDirectory files(chunk_directory);
+                directory = files.path();
+                CheckFiles(plan, pool, files, reference, fail_write);
+            }
+            if (fs::exists(directory))
+            {
+                throw std::runtime_error("Chunk test left temporary files behind");
+            }
+        } // for fail_write
+        std::cout << "File assembly and temporary file cleanup passed" << std::endl;
+    }
+
+    bm::str_sparse_vector<char, bvect, 32> strings(bm::use_null);
+    strings.set(1, "alpha");
+    strings.set(65541, "alphabet");
+    strings.set(131073, "beta");
+    strings.remap();
+    CheckVector(strings, pool);
+    bm::sparse_vector_float<sparse_vector_u32> floats(bm::use_null);
+    bm::sparse_vector_float<RSC> ranks;
+    unsigned i = 0;
+    for (unsigned bits : {0u, 0x80000000u, 1u, 0x3f800000u, 0xff800000u, 0x7fc12345u})
+    {
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        floats.set(i, f);
+        ranks.set(i, f);
+        i += 65537;
+    } // for bits
+    CheckVector(floats, pool);
+    CheckVector(ranks, pool);
+    pool.set_stop_mode(Pool::stop_when_done);
+    pool.join();
+    std::cout << "Parallel sparse-vector RAM checks passed" << std::endl;
+}
+} // namespace chunk_test
+
+/// List supported thread counts, focused tests and optional file settings.
 static
 void show_help()
 {
     std::cerr
         << "BitMagic C++ stress test for parallel algorithms " << endl
         << "--gather                - run only L8 gather parity fixtures" << endl
+        << "--svchunks              - run only parallel sparse-vector chunk tests" << endl
+        << "--svchunks-dir DIR      - include file checks in a writable directory (implies --svchunks)" << endl
+        << "--svchunks-pattern NAME - filename with one ###, default test_chunk_###.bm.tmp" << endl
         << "-h                      - help" << endl
         << "-j <number-of-threads>  - set number of threads to run" << endl
         ;
 }
 
 
+/** Parse @p argc entries in @p argv into the test options before pool startup.
+    Return zero to run the selected tests, or one on help or invalid input.
+*/
 static
 int parse_args(int argc, char *argv[])
 {
+    bool pattern_set = false;
     for (int i = 1; i < argc; ++i)
     {
         std::string arg = argv[i];
@@ -869,13 +1297,42 @@ int parse_args(int argc, char *argv[])
             gather_only = true;
             continue;
         }
+        if (arg == "--svchunks")
+        {
+            chunks_only = true;
+            continue;
+        }
+        if (arg == "--svchunks-dir" || arg == "--svchunks-pattern")
+        {
+            if (++i >= argc || !*argv[i])
+            {
+                std::cerr << arg << " requires a value\n";
+                return 1;
+            }
+            if (arg == "--svchunks-dir")
+            {
+                chunk_directory = argv[i];
+            }
+            else
+            {
+                chunk_pattern = argv[i];
+                pattern_set = true;
+            }
+            chunks_only = true;
+            continue;
+        }
         if (arg == "-j")
         {
             if (i + 1 < argc)
             {
                 const char* nt = argv[++i];
-                char *end;
-                num_threads = (unsigned) std::strtoul(nt, &end, 10);
+                const auto end = nt + std::strlen(nt);
+                const auto result = std::from_chars(nt, end, num_threads);
+                if (result.ec != std::errc() || result.ptr != end || !num_threads)
+                {
+                    std::cerr << "-j requires a positive thread count" << std::endl;
+                    return 1;
+                }
             }
             else
             {
@@ -885,6 +1342,26 @@ int parse_args(int argc, char *argv[])
             continue;
         }
     } // for
+    if (gather_only && chunks_only)
+    {
+        std::cerr << "Choose either --gather or --svchunks\n";
+        return 1;
+    }
+    if (chunk_directory.empty() && pattern_set)
+    {
+        std::cerr << "--svchunks-pattern requires --svchunks-dir\n";
+        return 1;
+    }
+    // A single filename only. Never interpret a supplied path or printf format.
+    constexpr const char* allowed =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-#";
+    if (chunk_pattern.find("###") == std::string::npos ||
+        std::count(chunk_pattern.begin(), chunk_pattern.end(), '#') != 3 ||
+        chunk_pattern.find_first_not_of(allowed) != std::string::npos)
+    {
+        std::cerr << "Use a filename with one ### and only letters, digits, '.', '_' or '-'\n";
+        return 1;
+    }
     return 0;
 }
 
@@ -932,6 +1409,15 @@ int main(int argc, char *argv[])
         cout << endl;
 
 
+        if (!gather_only)
+        {
+            chunk_test::Run<pool_mutex_type>("mutex");
+            chunk_test::Run<pool_spin_type>("spin");
+            if (chunks_only)
+            {
+                return 0;
+            }
+        }
         TestAutomaticXorPlan();
         TestParallelSV_SerialGather<pool_spin_type>("L8 rotating donors (spin)", false, 64, 1);
         TestParallelSV_SerialGather<pool_spin_type>("L8 distant donors (spin)", true, 64, 4);

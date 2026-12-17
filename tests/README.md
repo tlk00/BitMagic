@@ -13,6 +13,29 @@ Common headers may depend on other common headers and library headers. Keep
 helpers used by just one driver with that driver. Some existing fixture headers
 expect types declared by their including driver; they are not standalone APIs.
 
+## Parallel sparse-vector serialization
+
+Build `bmptest` with CMake or run `make -C tests/test_threads` for `ptest`.
+The default workload includes the RAM checks. Select just those checks with
+`--svchunks`, or include the RSC temporary-file example with `--svchunks-dir`.
+
+```sh
+./tests/test_threads/ptest --svchunks -j 4
+./tests/test_threads/ptest --svchunks-dir . --svchunks-pattern 'test_chunk_###.bm.tmp' -j 4
+```
+
+The directory must already exist and be writable. Each run creates a fresh
+subdirectory there. The optional filename pattern uses exactly one `###`
+for the chunk number, starting at `001`. The default is `test_chunk_###.bm.tmp`.
+Workers write separate files. The main thread assembles them in plan order,
+compares the merged file with the RAM record and removes the temporary data.
+The test also checks cleanup after a simulated write failure.
+
+Both mutex and spin-lock pools run the [chunk serialization tests](test_threads/ptest.cpp).
+They check byte equality with sequential chunk encoding, indexed reads and
+round trips. The [task builder](../docs/sparse-vector-chunks.md#using-a-thread-pool)
+reuses the serializer's internal XOR model.
+
 ## Stress workload modes
 
 Both `bmtest` and `bmtest64` accept `-fast` (or `--fast`) in debug and optimized
@@ -183,7 +206,7 @@ needed for the check. Native Mac NEON builds can use:
 
 ```sh
 cmake -S . -B /tmp/bm-tests -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-DBMNEONOPT
-cmake --build /tmp/bm-tests --target bmtest bmtest64 bm_debug_allocator_test
+cmake --build /tmp/bm-tests --target bmtest bmtest64 bmptest bm_debug_allocator_test
 ```
 
 Executables are written to the build directory's `bin/`. Existing stress and
@@ -193,7 +216,8 @@ IDE projects under `Common Test Headers`.
 The standalone targets are `bm_debug_allocator_test`,
 `bm_serial_compression_levels`, `bm_serial_gap_normalization`,
 `bm_serial_opcode_registry`, and `bm_serial_released_compat`.
-The first four are registered with CTest; build them before running:
+Build the registered regression targets and `bmptest` before running CTest.
+The `parallel_sv_chunks` test uses RAM only.
 
 ```sh
 ctest --test-dir /tmp/bm-tests --output-on-failure

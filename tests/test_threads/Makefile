@@ -39,4 +39,6 @@ DESTINATIONDIR=tests/test_threads
 
 include ../../makefile.in
 
+$(CXXOBJECTS): $(wildcard ../common/*.h)
+
 
