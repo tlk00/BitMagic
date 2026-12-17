@@ -205,6 +205,8 @@ add_executable(bvsample25 ${PROJECT_SOURCE_DIR}/samples/bvsample25/sample25.cpp 
 add_executable(bvsample26 ${PROJECT_SOURCE_DIR}/samples/bvsample26/sample26.cpp ${BM_HEADERS})
 add_executable(bvsample27 ${PROJECT_SOURCE_DIR}/samples/bvsample27/sample27.cpp ${BM_HEADERS})
 add_executable(bvsample28 ${PROJECT_SOURCE_DIR}/samples/bvsample28/sample28.cpp ${BM_HEADERS})
+add_executable(bvsample29 ${PROJECT_SOURCE_DIR}/samples/bvsample29/sample29.cpp ${BM_HEADERS})
+target_link_libraries(bvsample29 PRIVATE Threads::Threads)
 
 add_executable(bvsetalgebra ${PROJECT_SOURCE_DIR}/samples/bvsetalgebra/bvsetalgebra.cpp ${BM_HEADERS})
 add_executable(bv3vlogic ${PROJECT_SOURCE_DIR}/samples/bv3vlogic/bv3vlogic.cpp ${BM_HEADERS})

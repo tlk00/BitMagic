@@ -206,6 +206,7 @@ First compile and run a small example in the actual deployment configuration. Th
 
 - [Sample catalogue](../samples/readme.md)
 - [Streaming serialization and gather example](../samples/bvsample27/readme.md)
+- [Three-thread bit-vector serialization example](../samples/bvsample29/readme.md)
 - [Repository CMake configuration](../CMakeLists.txt)
 - [Shared Make configuration](../makefile.in)
 - [Design and methodology](https://bitmagic.io/design)

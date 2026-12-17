@@ -206,6 +206,7 @@ bool is_fast = false;
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
 #include "../common/selective_sblock_tests.h"
+#include "../common/serialization_chunk_tests.h"
 #include "../common/gap_arithmetic_selection_tests.h"
 #include "../common/file_readback.h"
 
@@ -7627,6 +7628,7 @@ void DesrializationTest2()
    bvtotal.clear();
    bv_target_s.clear(false);
 
+   bm::serializer<bvect> chunk_writer;
    int clcnt = 0;
 
    for (i = 0; i < repetitions; ++i)
@@ -7650,6 +7652,12 @@ void DesrializationTest2()
 
 
         bm::deserialize(bvtotal, smemv.data());
+        // Compare both writers against the same accumulator before the OR.
+        std::vector<unsigned char>().swap(sermemv1);
+        chunk_writer.set_bookmarks(bool(i & 1), 16);
+        serialization_chunk_test::CheckOperation(bv_target_s, *bvect_full1,
+                                                 chunk_writer, bm::set_OR, bvtotal, 0);
+
         od.deserialize(bv_target_s,
                                                    smemv.data(),
                                                    0,
@@ -9917,6 +9925,7 @@ static void CheckGeneratedSerializationLevels(const bvect& source)
         bm::serializer<bvect> ser;
         ser.set_compression_level(level);
         bm::serializer<bvect>::buffer bytes;
+        serialization_chunk_test::CheckGenerated(source, ser);
         ser.serialize(source, bytes);
         bvect restored;
         bm::deserialize(restored, bytes.data());
@@ -10106,6 +10115,8 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
                       smem2,
                       0,
                       op);
+
+    serialization_chunk_test::CheckOperation(bv1, bv2, file_ser, op, *bv_target, count);
 
     // check if operation was ok
     {
@@ -28256,6 +28267,8 @@ int main(int argc, char *argv[])
     if (is_all || is_bvser || is_bvbasic)
     {
         gap_arithmetic_test::TestGapBeforeBWT();
+        serialization_chunk_test::Run<bvect>(is_pedantic);
+        CheckAllocLeaks(false);
         serialization_allocator_test::Run();
         CheckAllocLeaks(false);
 

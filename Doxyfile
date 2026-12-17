@@ -104,6 +104,7 @@ INPUT                  = ./src/bm.h ./src/bmfunc.h  ./src/bmsimd.h ./src/bmneon.
 ./samples/bvsample26/sample26.cpp \
 ./samples/bvsample27/sample27.cpp \
 ./samples/bvsample28/sample28.cpp \
+./samples/bvsample29/sample29.cpp \
 ./samples/bvsetalgebra/bvsetalgebra.cpp \
 ./samples/bv3vlogic/bv3vlogic.cpp \
 ./samples/xsample01/xsample01.cpp \

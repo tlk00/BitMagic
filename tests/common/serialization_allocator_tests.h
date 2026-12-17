@@ -861,6 +861,41 @@ void CheckEmptyVectorSerialization()
     std::cout << "Empty vector serialization buffer sizes OK" << std::endl;
 }
 
+/** The plan is allocation free. A serializer and output buffer retain their
+    storage when alternating a large candidate, a zero run and a single block.
+*/
+inline
+void CheckChunkReuse()
+{
+    BV source;
+    for (unsigned i = 0; i < 70000; ++i)
+    {
+        source.set(1 + 3 * i);
+    } // for i
+    source.set(4 * bm::set_sub_total_bits + 5);
+    Serializer writer;
+    writer.set_compression_level(8);
+    writer.reset_compression_stats();
+    writer.allow_stat_reset(false);
+    Serializer::buffer bytes;
+    bm::bv_serialization_chunk plan[3];
+    const size_t before = tracking_block_allocator::allocations;
+    bm::bv_serialization_planner<BV> planner(source);
+    assert(planner.build_plan(plan, 3) == 3 && plan[2].last);
+    assert(before == tracking_block_allocator::allocations);
+    for (unsigned pass = 0; pass < 3; ++pass)
+    {
+        const size_t allocations = tracking_block_allocator::allocations;
+        for (const auto& chunk : plan)
+        {
+            writer.set_chunk(chunk);
+            writer.serialize(source, bytes);
+        } // for chunk
+        assert(writer.get_compression_stat()[bm::set_sblock_bienc_large] == pass + 1);
+        assert(!pass || allocations == tracking_block_allocator::allocations);
+    } // for pass
+}
+
 inline void Run()
 {
     {
@@ -869,6 +904,7 @@ inline void Run()
         CheckWaveStateReuse();
         CheckHierarchicalStateReuse();
         CheckRetainedScratch();
+        CheckChunkReuse();
         CheckPeriodicIndexRanking();
         Stats stats;
         size_t before = tracking_block_allocator::allocations;

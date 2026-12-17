@@ -59,6 +59,7 @@ SAMPLES = \
     bvsample26 \
     bvsample27 \
     bvsample28 \
+    bvsample29 \
     bvsample01_64 \
     bvsetalgebra \
     bv3vlogic \

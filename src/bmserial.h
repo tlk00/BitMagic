@@ -83,6 +83,138 @@ const unsigned set_compression_default = 6; ///< Default compression level
 const unsigned sparse_max_l5 = 48;  ///< Level 5 sparse block cutoff.
 const unsigned sparse_max_l6 = 256; ///< Default sparse block cutoff.
 
+/** One ordered fragment of a bvector serialization, with absolute coordinates.
+    @ingroup bvserial
+    The descriptor owns no memory. Keep the planned vector unchanged until all
+    fragments have been serialized. The current deserializer cannot read an
+    individual chunk from a multi-chunk plan. Concatenate all chunks in plan
+    order before deserialization.
+*/
+struct bv_serialization_chunk
+{
+    /// A run of entire homogeneous groups or one allocated second-level array.
+    enum class chunk_type : unsigned char { zero_run, full_run, superblock };
+
+    /// Capacity for the largest header, a finite run and a terminator.
+    static constexpr unsigned run_capacity = 32;
+
+    unsigned sb_from;           ///< First top-level index.
+    unsigned sb_count;          ///< Number of groups, zero for an inactive descriptor.
+    unsigned max_serialize_mem; ///< Output capacity in bytes, excluding codec scratch.
+    chunk_type type;            ///< Kind of fragment.
+    bool last;                  ///< Owns the terminator, independent of batch size.
+
+    /// Return true if this fragment owns the vector header.
+    bool is_first() const BMNOEXCEPT { return sb_from == 0; }
+};
+
+/** Incremental plan for serializing a bvector in superblock order.
+    @ingroup bvserial
+    @tparam BV Source bvector type.
+    Inspects pointers only. The planner borrows the immutable source and holds
+    no output iterators or buffers. All enumeration methods share one cursor.
+*/
+template<class BV>
+class bv_serialization_planner
+{
+public:
+    typedef BV bvector_type;
+    typedef bm::bv_serialization_chunk chunk_type;
+
+    /// Start at group zero. The source @p bv must outlive the planner.
+    explicit bv_serialization_planner(const BV& bv) BMNOEXCEPT
+        : bv_(bv) { reset(); }
+
+    /// Restart enumeration and locate the last allocated group.
+    void reset() BMNOEXCEPT;
+
+    /// Advance and fill @p chunk, or return false at the end of the plan.
+    bool next(chunk_type& chunk) BMNOEXCEPT;
+
+    /// Append all remaining chunks to @p out and return the number emitted.
+    template<class OutputIt>
+    size_t build_plan(OutputIt out)
+    { return build_plan(out, bm::set_top_array_size); }
+
+    /** Append up to @p max_chunks descriptors starting at output iterator
+        @p out. Return the number written. Resume with the next call.
+    */
+    template<class OutputIt>
+    size_t build_plan(OutputIt out, size_t max_chunks);
+
+private:
+    const BV& bv_;  ///< Borrowed source.
+    unsigned next_; ///< First group still to emit.
+    unsigned end_;  ///< Exclusive end, at least one even for an empty vector.
+};
+
+template<class BV>
+void bv_serialization_planner<BV>::reset() BMNOEXCEPT
+{
+    const auto& blocks = bv_.get_blocks_manager();
+    next_ = 0;
+    end_ = blocks.top_block_size();
+    while (end_ && !blocks.get_topblock(end_ - 1))
+    {
+        --end_;
+    } // while end_
+    if (!end_)
+    {
+        end_ = 1;
+    }
+}
+
+template<class BV>
+bool bv_serialization_planner<BV>::next(chunk_type& chunk) BMNOEXCEPT
+{
+    if (next_ == end_)
+    {
+        return false;
+    }
+    using kind = chunk_type::chunk_type;
+    const auto& blocks = bv_.get_blocks_manager();
+    chunk.sb_from = next_;
+    const auto* root = blocks.get_topblock(next_++);
+    if (!root || IS_FULL_BLOCK(reinterpret_cast<const bm::word_t*>(root)))
+    {
+        chunk.type = root ? kind::full_run : kind::zero_run;
+        while (next_ < end_ && blocks.get_topblock(next_) == root)
+        {
+            ++next_;
+        } // while next_
+        chunk.max_serialize_mem = chunk_type::run_capacity;
+    }
+    else
+    {
+        chunk.type = kind::superblock;
+        unsigned real_blocks = 0;
+        for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
+        {
+            real_blocks += IS_VALID_ADDR(root[j]);
+        } // for j
+        // At most 256 block prefixes, finite runs, bookmarks and framing.
+        chunk.max_serialize_mem = (real_blocks + 1) * bm::set_block_alloc_size;
+    }
+    chunk.sb_count = next_ - chunk.sb_from;
+    chunk.last = next_ == end_;
+    return true;
+}
+
+template<class BV>
+template<class OutputIt>
+size_t bv_serialization_planner<BV>::build_plan(OutputIt out, size_t max_chunks)
+{
+    chunk_type chunk;
+    size_t count = 0;
+    while (count < max_chunks && next(chunk))
+    {
+        *out = chunk;
+        ++out;
+        ++count;
+    } // while count
+    return count;
+}
+
 /** Codec settings replaced by a compression preset.
     @internal
     @ingroup bvserial
@@ -188,6 +320,7 @@ public:
     typedef bm::heap_vector<periodic_candidate_type, allocator_type, false> periodic_candidates_type; ///< Candidate groups with owned chain storage.
     typedef bm::block_selection_statistics<BV> block_selection_statistics_type; ///< Selection diagnostics using the application allocator.
     typedef byte_buffer<allocator_type>                buffer;
+    typedef bm::bv_serialization_chunk                chunk_type;
     typedef bm::bv_ref_vector<BV>                      bv_ref_vector_type;
     typedef bm::xor_sim_model<BV>                      xor_sim_model_type;
 
@@ -451,6 +584,18 @@ public:
     /*! @name Serialization Methods                                      */
     //@{
 
+    /** Select a copy of @p chunk from a bv_serialization_planner.
+        Every subsequent serialize() writes this fragment until replaced or
+        unset. Use the same immutable source, compatible settings and reference
+        bindings for all fragments. Each concurrent caller needs its own
+        serializer and output. Concatenate in plan order without separators.
+        Destructive serialization is unavailable while a chunk is selected.
+    */
+    void set_chunk(const chunk_type& chunk);
+
+    /// Resume whole-vector serialization, retaining settings and scratch.
+    void unset_chunk() BMNOEXCEPT { chunk_.sb_count = 0; }
+
     /**
         Bitvector serialization into memory block
         
@@ -460,7 +605,8 @@ public:
            It is responsibility of caller to allocate sufficient 
            amount of memory using information from calc_stat() function.        
         
-        @param buf_size - size of the output buffer
+        @param buf_size - size of the output buffer. For a selected chunk
+                          provide at least its max_serialize_mem bytes.
         
        @return Size of serialization block.
        @sa calc_stat     
@@ -474,7 +620,8 @@ public:
         @param bv       - input bitvector
         @param buf      - output buffer object
         @param bv_stat  - input (optional) bit-vector statistics object
-                          if NULL, serialize will compute the statistics
+                          if NULL, serialize will compute the statistics.
+                          A selected chunk supplies its own estimate instead.
     */
     void serialize(const BV& bv,
                    typename serializer<BV>::buffer& buf,
@@ -740,6 +887,29 @@ public:
 
 protected:
     template<class OUT> bool serialize_to(const BV& bv, OUT& out);
+
+    /** Encode absolute blocks in [@p from, @p to) of @p bv into @p out.
+        Populate @p survey for the last visited group. Return false on I/O failure.
+    */
+    template<class OUT>
+    bool serialize_blocks(const BV& bv, OUT& out, block_idx_type from,
+                          block_idx_type to, bm::bv_sub_survey& survey);
+
+    /** Encode the selected fragment of @p bv in retained storage, including
+        its own framing. Return bytes to append from chunk_buffer_.
+    */
+    size_t serialize_chunk(const BV& bv);
+
+    /// Append a finite run of @p n blocks to @p enc, FULL if @p ones, ZERO otherwise.
+    static void write_run(bm::encoder& enc, block_idx_type n, bool ones);
+
+    /// Return whether the current settings allow large group replacement.
+    bool use_large_sblocks() const BMNOEXCEPT
+    { return sblock_large_enabled_ && !ref_vect_ && !sb_bookmarks_ && !free_; }
+
+    /// Upper bound on the ordinary sparse BIC trial with metadata and padding.
+    static constexpr size_t sparse_trial_capacity =
+        size_t(bm::gap_max_bits) * sizeof(unsigned) + 1024;
 
     /// Allocate serialization temp buffers
     void alloc_temp_buffers();
@@ -1138,6 +1308,12 @@ private:
     /// Lazily construct and return exclusive large-superblock selection scratch.
     bm::large_sblock_workspace<BV>& large_sblock_scratch();
     void select_large_sblocks(const BV& bv, buffer& baseline, buffer& selected);
+    /** Try the large encodings of absolute group @p sb in @p bv with @p count
+        set bits. Return the best record in retained scratch and set @p bytes
+        to its length, or return null if no candidate qualifies.
+    */
+    const unsigned char* large_sblock_candidate(const BV& bv, unsigned sb,
+                                                unsigned count, size_t& bytes);
     bm::heap_vector<unsigned char, allocator_type, true> sblock_correction_record_;
     void (*wave_score_observer_)(void*, const bm::sblock_wave_score_observation&) = nullptr; ///< Optional search observer.
     void* wave_score_context_ = nullptr; ///< Borrowed observer state.
@@ -1194,6 +1370,8 @@ private:
     buffer             ref_xor_trial_buffer_; ///< outer reference prefix and residual
     buffer             gap_candidate_buffer_; ///< BIT-to-GAP candidate output
     buffer             output_buffer_; ///< retained allocator-typed output memory storage
+    chunk_type         chunk_{}; ///< Selected fragment, inactive by default.
+    buffer             chunk_buffer_; ///< Retained bounded trial and framing storage.
     block_arridx_type  block_positions_; ///< Shared block positions / GAP endpoints; exclusive codec scratch.
     sblock_arridx_type sb_bit_idx_arr_;
     unsigned           scores_[bm::block_waves];
@@ -3929,7 +4107,7 @@ enum serialization_header_mask {
     BM_HM_NO_GAPL = (1 << 4),  ///< no GAP levels
     BM_HM_64_BIT  = (1 << 5),  ///< 64-bit vector
     BM_HM_HXOR    = (1 << 6),  ///< reference-XOR compression turned ON
-    BM_HM_SPARSE  = (1 << 7)   ///< very sparse vector
+    BM_HM_SPARSE  = (1 << 7)   ///< Stream may contain grouped superblock records.
 };
 
 
@@ -4152,7 +4330,6 @@ struct large_sblock_workspace
     typename bm::deserializer<BV, bm::decoder>::block_starts_vect_type starts; ///< Record start blocks.
     bm::deserializer<BV, bm::decoder> reader; ///< Retained index decoder.
     BV scratch; ///< Decoder target.
-    BV holes; ///< Inverse candidate scratch.
     bm::heap_vector<size_t, allocator_type, true> offsets; ///< Baseline record offsets.
     bm::heap_vector<unsigned, allocator_type, true> values; ///< Original positions.
     bm::heap_vector<unsigned, allocator_type, true> transformed; ///< Corrected positions.
@@ -4168,6 +4345,13 @@ struct large_sblock_workspace
         @param selective Store excess span for a mixed-polarity record.
     */
     void encode_positions(bm::encoder& enc, unsigned sb, bool literal, bool selective);
+
+    /** Collect @p n relative positions in group @p sb of @p bv into values.
+        Use @p inverse for the whole group or @p polarity for per-block inversion.
+        A null polarity map selects uniform polarity.
+    */
+    void collect_positions(const BV& bv, unsigned sb, unsigned n, bool inverse,
+                           const bm::sblock_polarity_map* polarity);
 
     /** Try opcode 111 (bm::set_sblock_bienc_selective) for one source group.
         @param bv Borrowed input vector, unchanged.
@@ -4192,6 +4376,54 @@ void large_sblock_workspace<BV>::encode_positions(bm::encoder& enc, unsigned sb,
     bm::bit_out<bm::encoder> bits(enc);
     bm::sblock_large_encoder<decltype(bits)>::encode(
         bits, values.data(), n, sb, correction, transformed, literal, selective);
+}
+
+template<class BV>
+void large_sblock_workspace<BV>::collect_positions(
+    const BV& bv, unsigned sb, unsigned n, bool inverse,
+    const bm::sblock_polarity_map* polarity)
+{
+    const auto& blocks = bv.get_blocks_manager();
+    const bool final_sb = sb == bm::set_top_array_size - 1;
+    // One spare entry for a complemented id_max sentinel and one for the
+    // strict GAP conversion bound. Never enumerate the dense original.
+    values.resize(n + 2);
+    unsigned used = 0;
+    for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
+    {
+        const auto* block = blocks.get_block_ptr(sb, j);
+        const bool inv = polarity ? polarity->test(j) : inverse;
+        if (!IS_VALID_ADDR(block))
+        {
+            if (bool(block) != inv)
+            {
+                const unsigned width = bm::gap_max_bits -
+                    unsigned(final_sb && j == bm::set_sub_array_size - 1);
+                BM_ASSERT(used + width <= n);
+                for (unsigned k = 0; k < width; ++k)
+                {
+                    values[used++] = (j << bm::set_block_shift) + k;
+                } // for k
+            }
+            continue;
+        }
+        unsigned* dst = values.data() + used;
+        unsigned len = BM_IS_GAP(block) ?
+            bm::gap_convert_to_arr(dst, BMGAP_PTR(block), unsigned(values.size()) - used, inv) :
+            bm::bit_block_convert_to_arr(dst, block, inv);
+        if (inv && final_sb && j == bm::set_sub_array_size - 1)
+        {
+            bm::serialization_require(len && dst[len - 1] == bm::set_block_mask);
+            --len;
+        }
+        for (unsigned k = 0; k < len; ++k)
+        {
+            dst[k] += j << bm::set_block_shift;
+        } // for k
+        used += len;
+    } // for j
+    bm::serialization_require(used == n);
+    values.resize(n);
 }
 
 template<class BV>
@@ -4227,35 +4459,7 @@ size_t large_sblock_workspace<BV>::encode_selective(const BV& bv, unsigned sb)
         return 0;
     }
 
-    // One spare entry for a complemented id_max sentinel and one for the
-    // strict GAP conversion bound. Never enumerate the dense original.
-    values.resize(n + 2);
-    unsigned used = 0;
-    for (unsigned j = 0; j < bm::set_sub_array_size; ++j)
-    {
-        const auto* block = blocks.get_block_ptr(sb, j);
-        if (!block || IS_FULL_BLOCK(block))
-        {
-            continue;
-        }
-        const bool inv = polarity.test(j);
-        unsigned* dst = values.data() + used;
-        unsigned len = BM_IS_GAP(block) ?
-            bm::gap_convert_to_arr(dst, BMGAP_PTR(block), unsigned(values.size()) - used, inv) :
-            bm::bit_block_convert_to_arr(dst, block, inv);
-        if (inv && final_sb && j == bm::set_sub_array_size - 1)
-        {
-            bm::serialization_require(len && dst[len - 1] == bm::set_block_mask);
-            --len;
-        }
-        for (unsigned k = 0; k < len; ++k)
-        {
-            dst[k] += j << bm::set_block_shift;
-        } // for k
-        used += len;
-    } // for j
-    bm::serialization_require(used == n);
-    values.resize(n);
+    collect_positions(bv, sb, n, false, &polarity);
     selective_trial.resize(size_t(n) * sizeof(unsigned) + 1024);
     bm::encoder enc(selective_trial.data(), selective_trial.size());
     enc.put_8(bm::set_sblock_bienc_selective);
@@ -4581,6 +4785,26 @@ void serializer<BV>::set_curr_ref_idx(size_type ref_idx) BMNOEXCEPT
 }
 
 template<class BV>
+void serializer<BV>::set_chunk(const chunk_type& chunk)
+{
+    using kind = chunk_type::chunk_type;
+    bm::serialization_require(chunk.sb_from < bm::set_top_array_size &&
+        chunk.sb_count && chunk.sb_count <= bm::set_top_array_size - chunk.sb_from);
+    if (chunk.type == kind::superblock)
+    {
+        bm::serialization_require(chunk.sb_count == 1 &&
+            chunk.max_serialize_mem >= bm::set_block_alloc_size &&
+            chunk.max_serialize_mem <= (bm::set_sub_array_size + 1) * bm::set_block_alloc_size);
+    }
+    else
+    {
+        bm::serialization_require((chunk.type == kind::zero_run || chunk.type == kind::full_run) &&
+                                  chunk.max_serialize_mem == chunk_type::run_capacity);
+    }
+    chunk_ = chunk;
+}
+
+template<class BV>
 void serializer<BV>::encode_header(const BV& bv, bm::encoder& enc) BMNOEXCEPT
 {
     const blocks_manager_type& bman = bv.get_blocks_manager();
@@ -4607,6 +4831,11 @@ void serializer<BV>::encode_header(const BV& bv, bm::encoder& enc) BMNOEXCEPT
         header_flag_ |= BM_HM_HXOR; // XOR compression turned ON
     }
 
+    if (chunk_.sb_count)
+    {
+        // Later fragments can choose grouped records after this header is sent.
+        header_flag_ |= bm::BM_HM_SPARSE;
+    }
     enc.put_8(header_flag_);
 
     if (byte_order_serial_)
@@ -5892,13 +6121,13 @@ void serializer<BV>::serialize(const BV& bv,
                                const statistics_type* bv_stat)
 {
     statistics_type stat;
-    if (!bv_stat)
+    if (!chunk_.sb_count && !bv_stat)
     {
         bv.calc_stat(&stat);
         bv_stat = &stat;
     }
     
-    buf.resize(bv_stat->max_serialize_mem, false); // no-copy resize
+    buf.resize(chunk_.sb_count ? chunk_.max_serialize_mem : bv_stat->max_serialize_mem, false);
     optimize_ = free_ = false;
 
     unsigned char* data_buf = buf.data();
@@ -5914,6 +6143,7 @@ template<class BV>
 void serializer<BV>::optimize_serialize_destroy(BV& bv,
                                         typename serializer<BV>::buffer& buf)
 {
+    bm::serialization_require(!chunk_.sb_count);
     statistics_type st;
     optimize_ = true;
     if (!ref_vect_) // do not use block-free if XOR compression is setup
@@ -6737,30 +6967,44 @@ serializer<BV>::interpolated_arr_bit_block(const bm::word_t* block,
 
 
 
-#define BM_SER_NEXT_GRP(enc, nb, B_1ZERO, B_8ZERO, B_16ZERO, B_32ZERO, B_64ZERO) \
-   if (nb == 1u) \
-      enc.put_8(B_1ZERO); \
-   else if (nb < 256u) \
-   { \
-      enc.put_8(B_8ZERO); \
-      enc.put_8((unsigned char)nb); \
-   } \
-   else if (nb < 65536u) \
-   { \
-      enc.put_8(B_16ZERO); \
-      enc.put_16((unsigned short)nb); \
-   } \
-   else if (nb < bm::id_max32) \
-   { \
-      enc.put_8(B_32ZERO); \
-      enc.put_32(unsigned(nb)); \
-   } \
-   else \
-   {\
-      enc.put_8(B_64ZERO); \
-      enc.put_64(nb); \
-   }
-
+template<class BV>
+void serializer<BV>::write_run(bm::encoder& enc, block_idx_type n, bool ones)
+{
+    if (!n)
+    {
+        return;
+    }
+    if (n == 1)
+    {
+        enc.put_8(ones ? bm::set_block_1one : bm::set_block_1zero);
+        return;
+    }
+    if (!ones && n < 128)
+    {
+        enc.put_8(static_cast<unsigned char>(128 + n));
+        return;
+    }
+    if (n < 256)
+    {
+        enc.put_8(ones ? bm::set_block_8one : bm::set_block_8zero);
+        enc.put_8(static_cast<unsigned char>(n));
+    }
+    else if (n < 65536)
+    {
+        enc.put_8(ones ? bm::set_block_16one : bm::set_block_16zero);
+        enc.put_16(static_cast<unsigned short>(n));
+    }
+    else if (n < bm::id_max32)
+    {
+        enc.put_8(ones ? bm::set_block_32one : bm::set_block_32zero);
+        enc.put_32(unsigned(n));
+    }
+    else
+    {
+        enc.put_8(ones ? bm::set_block_64one : bm::set_block_64zero);
+        enc.put_64(n);
+    }
+}
 
 template<class BV>
 template<class OUT>
@@ -6881,6 +7125,7 @@ template<class BV>
 typename serializer<BV>::size_type
 serializer<BV>::serialize(const BV& bv, unsigned char* buf, size_t buf_size)
 {
+    bm::serialization_require(!chunk_.sb_count || buf_size >= chunk_.max_serialize_mem);
     bm::memory_serialization_encoder out(buf, buf_size);
     serialize_to(bv, out);
     return size_type(out.size());
@@ -8682,6 +8927,150 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
     ::memcpy(compression_stat_, stats_plain, sizeof(stats_plain));
 }
 
+template<class BV>
+const unsigned char* serializer<BV>::large_sblock_candidate(
+    const BV& bv, unsigned sb, unsigned count, size_t& bytes)
+{
+    const unsigned span = bm::set_sub_total_bits - unsigned(sb == bm::set_top_array_size - 1);
+    const unsigned zeros = span - count;
+    const bool inverse = count > span / 2 && zeros <= sblock_large_inverse_limit_;
+    const bool large = inverse || (count >= bm::sblock_large_format::minimum &&
+                                   count <= bm::sblock_large_format::maximum);
+    const bool selective = compression_level_ >= 8 && sblock_selective_enabled_ &&
+                           count > bm::gap_max_bits / 2 && count < span;
+    if (!large && !selective)
+    {
+        return nullptr;
+    }
+    auto& workspace = large_sblock_scratch();
+    const size_t selective_bytes = selective ? workspace.encode_selective(bv, sb) : 0;
+    const unsigned listed = inverse ? zeros : count;
+    if (large)
+    {
+        workspace.collect_positions(bv, sb, listed, inverse, nullptr);
+    }
+    auto& values = workspace.values;
+    auto& transformed = workspace.transformed;
+    auto& trial = workspace.trial;
+    bytes = size_t(-1);
+    const unsigned char* best_record = nullptr;
+    // The legacy inverse tail cannot represent distance 2^24
+    // from position zero and reserves the 24-bit all-ones value.
+    const bool tail_overflow = inverse &&
+        ((listed == 1 && values[0] <= 1) ||
+         (listed == 2 && !values[0] && values[1] <= 65536));
+    if (large && !tail_overflow)
+    {
+        trial.resize(size_t(listed) * sizeof(unsigned) + 1024);
+        bm::encoder encoded(trial.data(), trial.size());
+        encoded.put_8(bm::set_sblock_bienc_large);
+        workspace.encode_positions(encoded, sb, inverse, false);
+        bytes = encoded.size();
+        best_record = trial.data();
+    }
+
+    // The FULL map is part of opcode 109 (bm::set_sblock_bienc_wave_hierarchical) when
+    // wave selection is enabled by the active policy.
+    if (large && sblock_wave_enabled_ && wave_experiment_ && !inverse)
+    {
+        auto& full = workspace.full_blocks;
+        full.clear();
+        const auto& blocks = bv.get_blocks_manager();
+        for (unsigned block = 0; block < bm::set_sub_array_size; ++block)
+        {
+            if (IS_FULL_BLOCK(blocks.get_block_ptr(sb, block)))
+            {
+                full.push_back(block);
+            }
+        } // for block
+        if (!full.empty())
+        {
+            transformed.clear();
+            unsigned full_index = 0;
+            for (unsigned position : values)
+            {
+                const unsigned block = position >> bm::set_block_shift;
+                while (full_index < full.size() && full[full_index] < block)
+                {
+                    ++full_index;
+                }
+                if (full_index == full.size() || full[full_index] != block)
+                {
+                    transformed.push_back(position);
+                }
+            } // for position
+            const unsigned residual_count = unsigned(transformed.size());
+            bm::serialization_require(
+                listed == residual_count + unsigned(full.size()) * bm::gap_max_bits);
+            if (residual_count >= 2 && residual_count <= 131071)
+            {
+                auto& model = hier_model_;
+                model.build(transformed.data(), residual_count);
+                for (unsigned block : full)
+                {
+                    model.full_blocks.push_back(block);
+                } // for block
+                unsigned best_width = 0, best_mode = 0;
+                size_t best_wave_bytes = bytes;
+                for (unsigned width = 0; width < 6; ++width)
+                {
+                    model.wave.wave_size = 128u << width;
+                    model.wave.wave_count = unsigned(model.blocks.size()) *
+                        bm::gap_max_bits / model.wave.wave_size;
+                    bm::sblock_wave_record wave_record;
+                    model.wave.prepare(model.source.data(), residual_count,
+                                       wave_record, true);
+                    model.pairs();
+                    for (unsigned mode = 0; mode < 4; ++mode)
+                    {
+                        if (mode == 3 && !model.entries)
+                        {
+                            continue;
+                        }
+                        bm::sblock_wave_bit_counter counter;
+                        model.encode(counter, sb, width, mode);
+                        const size_t candidate = 1 +
+                            size_t(4 * ((counter.bits + 31) / 32));
+                        if (candidate < best_wave_bytes)
+                        {
+                            best_wave_bytes = candidate;
+                            best_width = width;
+                            best_mode = mode;
+                        }
+                    } // for mode
+                } // for width
+                if (best_wave_bytes < bytes)
+                {
+                    auto& wave_trial = workspace.wave_trial;
+                    wave_trial.resize(best_wave_bytes + 1);
+                    bm::encoder wave_encoded(wave_trial.data(), wave_trial.size());
+                    wave_encoded.put_8(bm::set_sblock_bienc_wave_hierarchical);
+                    model.wave.wave_size = 128u << best_width;
+                    model.wave.wave_count = unsigned(model.blocks.size()) *
+                        bm::gap_max_bits / model.wave.wave_size;
+                    bm::sblock_wave_record wave_record;
+                    model.wave.prepare(model.source.data(), residual_count,
+                                       wave_record, true);
+                    model.pairs();
+                    {
+                        bit_out_type bits(wave_encoded);
+                        model.encode(bits, sb, best_width, best_mode);
+                    }
+                    bm::serialization_require(wave_encoded.size() == best_wave_bytes);
+                    bytes = best_wave_bytes;
+                    best_record = wave_trial.data();
+                }
+            }
+        }
+    }
+    if (selective_bytes && selective_bytes < bytes)
+    {
+        bytes = selective_bytes;
+        best_record = workspace.selective_trial.data();
+    }
+    return best_record;
+}
+
 /** \brief Replace an eligible span only when the complete records save bytes.
     \ingroup bvserial
     @internal
@@ -8749,51 +9138,9 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
     offsets.push_back(baseline.size());
     bm::encoder output(selected.data(), selected.size());
     output.memcpy(baseline.data(), offsets[0]);
-    auto& values = workspace.values;
-    auto& transformed = workspace.transformed;
-    auto& trial = workspace.trial;
     unsigned char tail[16];
     block_idx_type previous_sb = block_idx_type(-1);
     bool changed = false;
-    // A run crossing the group boundary is split only in the winning trial.
-    auto write_run = [](bm::encoder& enc, block_idx_type n, bool ones)
-    {
-        if (!n)
-        {
-            return;
-        }
-        if (n == 1)
-        {
-            enc.put_8(ones ? bm::set_block_1one : bm::set_block_1zero);
-            return;
-        }
-        if (!ones && n < 128)
-        {
-            enc.put_8(static_cast<unsigned char>(128 + n));
-            return;
-        }
-        if (n < 256)
-        {
-            enc.put_8(ones ? bm::set_block_8one : bm::set_block_8zero);
-            enc.put_8(static_cast<unsigned char>(n));
-        }
-        else if (n < 65536)
-        {
-            enc.put_8(ones ? bm::set_block_16one : bm::set_block_16zero);
-            enc.put_16(static_cast<unsigned short>(n));
-        }
-        else if (bm::id64_t(n) <= 0xFFFFFFFFull)
-        {
-            enc.put_8(ones ? bm::set_block_32one : bm::set_block_32zero);
-            enc.put_32(unsigned(n));
-        }
-        else
-        {
-            enc.put_8(ones ? bm::set_block_64one : bm::set_block_64zero);
-            enc.put_64(n);
-        }
-    };
-
     for (size_t i = 0; i < starts.size();)
     {
         unsigned code = baseline.data()[offsets[i]];
@@ -8817,37 +9164,11 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
             previous_sb = sb;
             count = unsigned(bv.count_range(first, last));
         }
-        unsigned span = unsigned(last - first + 1), zeros = span - count;
-        bool inverse = count > span / 2 && zeros <= sblock_large_inverse_limit_;
-        const bool large = inverse || (count >= bm::sblock_large_format::minimum &&
-                                       count <= bm::sblock_large_format::maximum);
-        const size_t selective_bytes = selective && count > bm::gap_max_bits / 2 &&
-            count < span ? workspace.encode_selective(bv, unsigned(sb)) : 0;
-        if (large || selective_bytes)
+        size_t best_record_bytes = 0;
+        const auto* best_record =
+            large_sblock_candidate(bv, unsigned(sb), count, best_record_bytes);
+        if (best_record)
         {
-            const unsigned listed = large ? (inverse ? zeros : count) : 0;
-            values.clear();
-            values.reserve(listed);
-            if (inverse)
-            {
-                auto& holes = workspace.holes;
-                holes.clear();
-                holes.set_range(first, last);
-                holes -= bv;
-                for (auto e = holes.first(); e.valid(); ++e)
-                {
-                    values.push_back(unsigned(*e - first));
-                } // for e
-            }
-            else if (large)
-            {
-                for (auto e = bv.get_enumerator(first);
-                     e.valid() && bm::id64_t(*e) - first < bm::set_sub_total_bits; ++e)
-                {
-                    values.push_back(unsigned(*e - first));
-                } // for e
-            }
-            bm::serialization_require(values.size() == listed);
             // A preceding full run may already own leading set bits in this
             // group. Leave such shared records intact in this first experiment.
             if (bm::id64_t(*bv.get_enumerator(first)) >=
@@ -8879,125 +9200,6 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                         write_run(tail_enc, starts[j] - end, ones);
                     }
                     const size_t old_bytes = offsets[j] - offsets[i];
-                    size_t best_record_bytes = old_bytes;
-                    const unsigned char* best_record = nullptr;
-                    unsigned best_opcode = bm::set_sblock_bienc_large;
-                    // The legacy inverse tail cannot represent distance 2^24
-                    // from position zero and reserves the 24-bit all-ones value.
-                    const bool tail_overflow = inverse &&
-                        ((listed == 1 && values[0] <= 1) ||
-                         (listed == 2 && !values[0] && values[1] <= 65536));
-                    if (large && !tail_overflow)
-                    {
-                        trial.resize(size_t(listed) * sizeof(unsigned) + 1024);
-                        bm::encoder encoded(trial.data(), trial.size());
-                        encoded.put_8(bm::set_sblock_bienc_large);
-                        workspace.encode_positions(encoded, unsigned(sb), inverse, false);
-                        best_record_bytes = encoded.size();
-                        best_record = trial.data();
-                    }
-
-                    // The FULL map is part of opcode 109 whenever hierarchical
-                    // wave selection is enabled by the active policy.
-                    if (large && sblock_wave_enabled_ && wave_experiment_ && !inverse)
-                    {
-                        auto& full = workspace.full_blocks;
-                        full.clear();
-                        const auto& blocks = bv.get_blocks_manager();
-                        for (unsigned block = 0; block < bm::set_sub_array_size; ++block)
-                        {
-                            if (IS_FULL_BLOCK(blocks.get_block_ptr(unsigned(sb), block)))
-                            {
-                                full.push_back(block);
-                            }
-                        } // for block
-                        if (!full.empty())
-                        {
-                            transformed.clear();
-                            unsigned full_index = 0;
-                            for (unsigned position : values)
-                            {
-                                const unsigned block = position >> bm::set_block_shift;
-                                while (full_index < full.size() && full[full_index] < block)
-                                {
-                                    ++full_index;
-                                }
-                                if (full_index == full.size() || full[full_index] != block)
-                                {
-                                    transformed.push_back(position);
-                                }
-                            } // for position
-                            const unsigned residual_count = unsigned(transformed.size());
-                            bm::serialization_require(
-                                listed == residual_count + unsigned(full.size()) * bm::gap_max_bits);
-                            if (residual_count >= 2 && residual_count <= 131071)
-                            {
-                                auto& model = hier_model_;
-                                model.build(transformed.data(), residual_count);
-                                for (unsigned block : full)
-                                {
-                                    model.full_blocks.push_back(block);
-                                } // for block
-                                unsigned best_width = 0, best_mode = 0;
-                                size_t best_wave_bytes = best_record_bytes;
-                                for (unsigned width = 0; width < 6; ++width)
-                                {
-                                    model.wave.wave_size = 128u << width;
-                                    model.wave.wave_count = unsigned(model.blocks.size()) *
-                                        bm::gap_max_bits / model.wave.wave_size;
-                                    bm::sblock_wave_record wave_record;
-                                    model.wave.prepare(model.source.data(), residual_count,
-                                                       wave_record, true);
-                                    model.pairs();
-                                    for (unsigned mode = 0; mode < 4; ++mode)
-                                    {
-                                        if (mode == 3 && !model.entries)
-                                        {
-                                            continue;
-                                        }
-                                        bm::sblock_wave_bit_counter counter;
-                                        model.encode(counter, unsigned(sb), width, mode);
-                                        const size_t candidate = 1 +
-                                            size_t(4 * ((counter.bits + 31) / 32));
-                                        if (candidate < best_wave_bytes)
-                                        {
-                                            best_wave_bytes = candidate;
-                                            best_width = width;
-                                            best_mode = mode;
-                                        }
-                                    } // for mode
-                                } // for width
-                                if (best_wave_bytes < best_record_bytes)
-                                {
-                                    auto& wave_trial = workspace.wave_trial;
-                                    wave_trial.resize(best_wave_bytes + 1);
-                                    bm::encoder wave_encoded(wave_trial.data(), wave_trial.size());
-                                    wave_encoded.put_8(bm::set_sblock_bienc_wave_hierarchical);
-                                    model.wave.wave_size = 128u << best_width;
-                                    model.wave.wave_count = unsigned(model.blocks.size()) *
-                                        bm::gap_max_bits / model.wave.wave_size;
-                                    bm::sblock_wave_record wave_record;
-                                    model.wave.prepare(model.source.data(), residual_count,
-                                                       wave_record, true);
-                                    model.pairs();
-                                    {
-                                        bit_out_type bits(wave_encoded);
-                                        model.encode(bits, unsigned(sb), best_width, best_mode);
-                                    }
-                                    bm::serialization_require(wave_encoded.size() == best_wave_bytes);
-                                    best_record_bytes = best_wave_bytes;
-                                    best_record = wave_trial.data();
-                                    best_opcode = bm::set_sblock_bienc_wave_hierarchical;
-                                }
-                            }
-                        }
-                    }
-                    if (selective_bytes && selective_bytes < best_record_bytes)
-                    {
-                        best_record_bytes = selective_bytes;
-                        best_record = workspace.selective_trial.data();
-                        best_opcode = bm::set_sblock_bienc_selective;
-                    }
                     const size_t new_bytes = best_record_bytes + tail_enc.size();
                     if (new_bytes < old_bytes)
                     {
@@ -9012,7 +9214,7 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                                 --compression_stat_[c];
                             }
                         } // for k
-                        ++compression_stat_[best_opcode];
+                        ++compression_stat_[*best_record];
                         if (end == bm::set_total_blocks && j < starts.size() &&
                             (baseline.data()[offsets[j]] == bm::set_block_azero ||
                              baseline.data()[offsets[j]] == bm::set_block_end))
@@ -9039,12 +9241,99 @@ void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
 }
 
 template<class BV>
+size_t serializer<BV>::serialize_chunk(const BV& bv)
+{
+    using kind = chunk_type::chunk_type;
+    const bool data = chunk_.type == kind::superblock;
+    // Ordinary codecs may temporarily exceed the final record size. Allow
+    // the entire sparse BIC trial plus padding before committing any bytes.
+    const size_t extra = data ? sparse_trial_capacity : 0;
+    chunk_buffer_.resize(chunk_.max_serialize_mem + extra, false);
+    bm::memory_serialization_encoder out(chunk_buffer_.data(), chunk_buffer_.size());
+    auto& enc = out.get_encoder();
+    if (chunk_.is_first())
+    {
+        encode_header(bv, enc);
+    }
+    const block_idx_type length = block_idx_type(chunk_.sb_count) * bm::set_sub_array_size;
+    if (!data)
+    {
+        if (chunk_.last && chunk_.type == kind::zero_run)
+        {
+            enc.put_8(bm::set_block_azero);
+        }
+        else
+        {
+            write_run(enc, length, chunk_.type == kind::full_run);
+            if (chunk_.last)
+            {
+                enc.put_8(bm::set_block_end);
+            }
+        }
+        return enc.size();
+    }
+
+    const auto* root = bv.get_blocks_manager().get_topblock(chunk_.sb_from);
+    bm::serialization_require(IS_VALID_ADDR(reinterpret_cast<const bm::word_t*>(root)));
+    const block_idx_type from = block_idx_type(chunk_.sb_from) * bm::set_sub_array_size;
+    const bool select = use_large_sblocks();
+    size_type stats_before[256];
+    if (select)
+    {
+        ::memcpy(stats_before, compression_stat_, sizeof(stats_before));
+    }
+    bm::bv_sub_survey survey;
+    unsigned char* body = enc.get_pos();
+    bm::serialization_require(serialize_blocks(bv, out, from, from + length, survey));
+    if (select)
+    {
+        // The entire group is ours. No index or reconstruction of crossing
+        // runs is needed. The final terminator costs one byte on either path.
+        size_t bytes = 0;
+        const auto* record =
+            large_sblock_candidate(bv, chunk_.sb_from, unsigned(survey.bv_count), bytes);
+        if (record && bytes + unsigned(chunk_.last) < size_t(enc.get_pos() - body))
+        {
+            enc.set_pos(body);
+            enc.memcpy(record, bytes);
+            if (chunk_.last)
+            {
+                enc.put_8(bm::set_block_end);
+            }
+            ::memcpy(compression_stat_, stats_before, sizeof(stats_before));
+            ++compression_stat_[*record];
+        }
+    }
+    return enc.size();
+}
+
+template<class BV>
 template<class OUT>
 bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
 {
-    if (sblock_large_enabled_ && !ref_vect_ && !sb_bookmarks_ && !free_)
+    BM_ASSERT(temp_block_);
+    if (use_large_sblocks())
     {
-        bm::serialization_require(!ref_vect_ && !sb_bookmarks_ && !free_ && compression_level_>=5);
+        bm::serialization_require(compression_level_ >= 5);
+    }
+    if (chunk_.sb_count)
+    {
+        bm::serialization_require(!free_ && !optimize_);
+        if (allow_stat_reset_)
+        {
+            reset_compression_stats();
+        }
+        const size_t bytes = serialize_chunk(bv);
+        bm::serialization_require(bytes && bytes < chunk_.max_serialize_mem);
+        if (!out.reserve(output_buffer_, bytes + 1))
+        {
+            return false;
+        }
+        out.get_encoder().memcpy(chunk_buffer_.data(), bytes);
+        return out.flush();
+    }
+    if (use_large_sblocks())
+    {
         auto& scratch = large_sblock_scratch();
         auto& baseline = scratch.baseline;
         auto& selected = scratch.selected;
@@ -9058,24 +9347,28 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
         out.get_encoder().memcpy(selected.data(),selected.size());
         return out.flush();
     }
-    BM_ASSERT(temp_block_);
-
     if (allow_stat_reset_)
+    {
         reset_compression_stats();
-    const blocks_manager_type& bman = bv.get_blocks_manager();
-
-    bm::encoder& enc = out.get_encoder();
+    }
     const size_t header_offset = out.size();
-    encode_header(bv, enc);
+    encode_header(bv, out.get_encoder());
+    bm::bv_sub_survey survey;
+    return serialize_blocks(bv, out, 0, bm::set_total_blocks, survey) &&
+           out.flush() && out.patch(header_offset, &header_flag_, 1);
+}
 
-    bookmark_state  sb_bookmark(sb_range_);
-
+template<class BV>
+template<class OUT>
+bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type from,
+                                      block_idx_type to, bm::bv_sub_survey& sub_stat)
+{
+    const blocks_manager_type& bman = bv.get_blocks_manager();
+    bm::encoder& enc = out.get_encoder();
+    bookmark_state sb_bookmark(sb_range_);
     unsigned i_last = ~0u;
-
-    bm::bv_sub_survey sub_stat; // cache for BC/GC info for the sub of blocks
-
     block_idx_type i, j;
-    for (i = 0; i < bm::set_total_blocks; ++i)
+    for (i = from; i < to; ++i)
     {
         if (!out.flush())
             return false;
@@ -9105,6 +9398,12 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
                 bool is_sparse_sub = bman.is_sparse_sblock(
                     i0, sparse_cutoff_, sub_stat, sblock_gap_tolerance_);
 
+                if (chunk_.sb_count)
+                {
+                    const unsigned real_blocks = sub_stat.bit_blocks + sub_stat.gap_blocks;
+                    bm::serialization_require(chunk_.max_serialize_mem >=
+                        (real_blocks + 1) * bm::set_block_alloc_size);
+                }
                 // Low levels avoid BIC trials at or above 40% occupancy.
                 // The survey includes all 256 slots, many of which may be empty.
                 const unsigned occupied = sub_stat.effective_blocks;
@@ -9120,9 +9419,10 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
                     {
                         // At most 65535 integers, each using at most 32 bits
                         // in BIC, plus scalar metadata and word padding.
-                        if (!out.reserve(output_buffer_,
-                                size_t(65536) * sizeof(unsigned) + 1024))
+                        if (!out.reserve(output_buffer_, sparse_trial_capacity))
+                        {
                             return false;
+                        }
                         unsigned char* route_begin = enc.get_pos();
                         if (sblock_adaptive_enabled_ || sblock_wave_enabled_)
                             bienc_arr_sblock_select(bv, i0, enc);
@@ -9196,30 +9496,26 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
         zero_block:
             if (gap_route_diagnostics_ && blk && BM_IS_GAP(blk))
                 ++gap_route_stats_.folded_gap;
-            flag = 1;
-            block_idx_type next_nb = bman.find_next_nz_block(i+1, false);
-            if (next_nb == bm::set_total_blocks) // no more blocks
+            block_idx_type next_nb = i + 1;
+            if (chunk_.sb_count)
             {
-                enc.put_8(set_block_azero);
-                return out.flush() &&
-                       out.patch(header_offset, &header_flag_, 1);
+                // The survey covers exactly this chunk. A global search could
+                // traverse a very long zero run owned by the next task.
+                while (next_nb < to && !sub_stat.bc_arr[next_nb - from])
+                {
+                    ++next_nb;
+                } // while next_nb
             }
-            block_idx_type nb = next_nb - i;
-            
-            if (nb > 1 && nb < 128)
+            else
             {
-                // special (but frequent) case -- GAP delta fits in 7bits
-                unsigned char c = (unsigned char)((1u << 7) | nb);
-                enc.put_8(c);
+                next_nb = bman.find_next_nz_block(next_nb, false);
             }
-            else 
+            if (next_nb == to && (!chunk_.sb_count || chunk_.last))
             {
-                BM_SER_NEXT_GRP(enc, nb, set_block_1zero,
-                                      set_block_8zero, 
-                                      set_block_16zero, 
-                                      set_block_32zero,
-                                      set_block_64zero)
+                enc.put_8(bm::set_block_azero);
+                return true;
             }
+            write_run(enc, next_nb - i, false);
             i = next_nb - 1;
             continue;
         }
@@ -9233,7 +9529,7 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
                     ++gap_route_stats_.folded_gap;
                 flag = 1;
                 // Look ahead for similar blocks
-                for(j = i+1; j < bm::set_total_blocks; ++j)
+                for (j = i + 1; j < to; ++j)
                 {
                     bm::get_block_coord(j, i0, j0);
                     if (i0 >= bman.top_block_size())
@@ -9254,20 +9550,12 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
 
                 // TODO: improve this condition, because last block is always
                 // has 0 at the end, thus this never happen in practice
-                if (j == bm::set_total_blocks)
+                if (!chunk_.sb_count && j == bm::set_total_blocks)
                 {
-                    enc.put_8(set_block_aone);
+                    enc.put_8(bm::set_block_aone);
                     break;
                 }
-                else
-                {
-                   block_idx_type nb = j - i;
-                   BM_SER_NEXT_GRP(enc, nb, set_block_1one,
-                                         set_block_8one, 
-                                         set_block_16one, 
-                                         set_block_32one,
-                                         set_block_64one)
-                }
+                write_run(enc, j - i, true);
                 i = j - 1;
                 continue;
             }
@@ -9350,8 +9638,11 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
  
     } // for i
 
-    enc.put_8(set_block_end);
-    return out.flush() && out.patch(header_offset, &header_flag_, 1);
+    if (!chunk_.sb_count || chunk_.last)
+    {
+        enc.put_8(bm::set_block_end);
+    }
+    return true;
 }
 
 
@@ -12884,21 +13175,32 @@ dec_last_size = dec_size;
 
     bman.shrink_top_blocks(); // reduce top blocks to necessary size
 
-    // Every superblock format can consume the final address-space group.
-    // Consume and index its trailing END identically in RAM and streams.
+    // A sparse-capable stream may finish the address space with an ordinary
+    // block too. Consume and index opcode 0 (bm::set_block_end) in both readers.
+    // Keep legacy unflagged ordinary RAM traversal unchanged.
     if (nb_i == bm::set_total_blocks &&
-        (btype == set_sblock_bienc || btype == set_sblock_bienc_v3 ||
+        ((header_flag & bm::BM_HM_SPARSE) ||
+         btype == set_sblock_bienc || btype == set_sblock_bienc_v3 ||
          btype == set_sblock_bienc_adaptive ||
          btype == set_sblock_bienc_wave_hierarchical ||
          btype == set_sblock_bienc_wave_runs ||
          btype == bm::set_sblock_bienc_selective ||
          btype == set_sblock_bienc_large))
     {
-        const size_t end_pos=in.tell();
-        if (!in.prepare(1) || dec.get_8()!=set_block_end) return size_t(-1);
-        if (deserialization_index_out_) deserialization_index_out_->add_marker_offset(end_pos);
-        if (record_block_starts_) record_block_starts_->push_back(nb_i);
-        btype=set_block_end;
+        const size_t end_pos = in.tell();
+        if (!in.prepare(1) || dec.get_8() != bm::set_block_end)
+        {
+            return size_t(-1);
+        }
+        if (deserialization_index_out_)
+        {
+            deserialization_index_out_->add_marker_offset(end_pos);
+        }
+        if (record_block_starts_)
+        {
+            record_block_starts_->push_back(nb_i);
+        }
+        btype = bm::set_block_end;
     }
     // The writer appends END after exhausting the logical block domain.
     // AZERO already terminates the writer; END is itself the final byte.

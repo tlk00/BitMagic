@@ -218,6 +218,7 @@ those high bit positions. Verification uses the matching 64-bit RAM interfaces.
 
 ## Related serialization examples
 
+- [bvsample29](../bvsample29/readme.md) uses three threads to serialize chunks of one bit-vector to separate files and combines them in plan order.
 - [bvsample04](../bvsample04/readme.md): RAM serialization, buffer ownership, and ordinary deserialization.
 - [bvsample14](../bvsample14/readme.md): set algebra and count operations on serialized RAM BLOBs.
 - [bvsample22](../bvsample22/readme.md): bookmarks and selective range deserialization.

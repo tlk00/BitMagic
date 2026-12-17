@@ -52,6 +52,7 @@ TARGETS_BLD =  \
               samples/bvsample26 \
               samples/bvsample27 \
               samples/bvsample28 \
+              samples/bvsample29 \
               samples/bvsample01_64 \
               samples/bvsetalgebra \
               samples/bv3vlogic \

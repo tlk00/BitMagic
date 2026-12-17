@@ -174,6 +174,8 @@ Bookmarks and optional persistent deserialization indexes help locate relevant e
 
 The provided stream adapter requires seeking, including header and bookmark patching on output. It is not a forward-only network writer. Custom integrations must honor the channel's positioning, buffering, completion, and error-handling contracts; these are documented alongside the implementation.
 
+[Parallel bit-vector serialization](https://github.com/tlk00/BitMagic/tree/master/samples/bvsample29) shows how three threads can compress separate chunks of one immutable `bm::bvector<>`. The current reader cannot deserialize individual chunks. Combine them in plan order before reading the vector.
+
 See [bit-vector file I/O and indexed gather](https://github.com/tlk00/BitMagic/tree/master/samples/bvsample27), [memory-mapped string retrieval](https://github.com/tlk00/BitMagic/tree/master/samples/strsvsample10), and [persistent float retrieval indexes](https://github.com/tlk00/BitMagic/tree/master/samples/svfsample05).
 
 ### Format compatibility
