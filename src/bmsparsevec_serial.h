@@ -209,6 +209,15 @@ public:
 public:
     sparse_vector_serializer();
 
+    /** Copy value and NULL compression options, bookmarks and XOR policy.
+        @param src Idle source, safe for concurrent readers.
+        External XOR references and models are borrowed and must remain
+        immutable and alive during use. Internal references and models are
+        built locally for each input. The destination retains its buffers,
+        counters and observers and resumes whole-vector mode. Self-copy is safe.
+    */
+    void copy_settings_from(const sparse_vector_serializer& src);
+
 
     /*! @name Compression settings                               */
     ///@{
@@ -437,7 +446,7 @@ protected:
     bv_ref_vector_type               bv_ref_;
     xor_sim_model_type               sim_model_;
     const bv_ref_vector_type*        bv_ref_ptr_;
-    const xor_sim_model_type*        sim_model_ptr_;
+    const xor_sim_model_type*        sim_model_ptr_ = nullptr; ///< Borrowed external XOR model.
 };
 
 /**
@@ -1492,6 +1501,26 @@ size_t sparse_vector_deserialization_index<BV>::memory_used() const BMNOEXCEPT
 // -------------------------------------------------------------------------
 
 template<typename SV>
+void sparse_vector_serializer<SV>::copy_settings_from(
+                                    const sparse_vector_serializer& src)
+{
+    if (this == &src)
+    {
+        return;
+    }
+    // The plane encoder can hold temporary bindings owned by the source.
+    // Only the sparse serializer's external bindings may be shared.
+    bvs_.set_ref_vectors(nullptr);
+    bvs_.copy_options_from(src.bvs_);
+    null_settings_ = src.null_settings_;
+    use_null_settings_ = src.use_null_settings_;
+    serialize_external_null_ = src.serialize_external_null_;
+    is_xor_ref_ = src.is_xor_ref_;
+    bv_ref_ptr_ = src.bv_ref_ptr_;
+    sim_model_ptr_ = bv_ref_ptr_ ? src.sim_model_ptr_ : nullptr;
+}
+
+template<typename SV>
 void sparse_vector_serializer<SV>::set_compression_level(unsigned level) BMNOEXCEPT
 {
     if (level <= bm::set_compression_max)
@@ -1532,7 +1561,7 @@ auto sparse_vector_serializer<SV>::serialize_plane(
 
         /// Restore the active settings without resetting counters or scratch.
         ~settings_guard() { active = saved; }
-    } guard = { bvs_, bvs_ };
+    } guard = { bvs_.settings_.compression, bvs_.settings_.compression };
     guard.active = null_settings_;
     return bvs_.serialize(bv, args...);
 }

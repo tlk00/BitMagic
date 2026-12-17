@@ -272,6 +272,26 @@ struct serializer_compression_settings
     bm::periodic_options step2_options_; ///< Step-two periodic search.
 };
 
+/** @internal Bvector options copied between independently owned serializers.
+    @ingroup bvserial
+    Applying a compression preset or switching to the NULL preset replaces
+    only the compression member. The remaining options apply to every preset.
+*/
+struct serializer_settings
+{
+    bm::serializer_compression_settings compression; ///< Active preset and overrides.
+    bool gap_serial_ = false; ///< Write GAP levels in the header.
+    bool byte_order_serial_ = true; ///< Write byte order in the header.
+    bool sb_bookmarks_ = false; ///< Enable bookmarks.
+    unsigned sb_range_ = 0; ///< Requested bookmark spacing in blocks.
+    bool bic_drange_ = true; ///< Reduce BIC dynamic range when possible.
+    float bie_bits_per_int_ = 2.2f; ///< Estimated BIC bits per integer.
+    bm::id64_t bwt_vector_index_ = 0; ///< Input ordinal for BWT observations.
+    bm::id64_t periodic_vector_index_ = 0; ///< Input ordinal for periodic sampling.
+    bool gap_route_diagnostics_ = false; ///< Collect GAP routing statistics.
+    bool allow_stat_reset_ = true; ///< Reset compression counters on each call.
+};
+
 /// Internal lazily constructed large-superblock selection storage.
 template<class BV> struct large_sblock_workspace;
 
@@ -303,7 +323,7 @@ struct sblock_bic_record
     @ingroup bvserial 
 */
 template<class BV>
-class serializer : private bm::serializer_compression_settings
+class serializer
 {
     template<class SVect> friend class sparse_vector_serializer;
 public:
@@ -345,6 +365,17 @@ public:
     serializer(bm::word_t*  temp_block);
 
     ~serializer();
+
+    /** Copy the effective encoding options from a configured serializer.
+        @param src Idle source. Multiple workers may read it concurrently.
+        External XOR references and the similarity model remain borrowed and
+        must stay immutable and alive during use. Attaching references may
+        allocate local XOR scratch. Select the target reference index and
+        chunk after copying. Both reset to their defaults on a new copy.
+        The destination keeps its allocator, buffers, counters and observers.
+        Copying from self has no effect.
+    */
+    void copy_settings_from(const serializer& src);
 
     /*! @name Compression level settings                               */
     //@{
@@ -396,7 +427,7 @@ public:
     /// remain the complete-size fallback, including with reference XOR.
     void set_gap_xor_options(bool enabled)
     {
-        gap_xor_enabled_ = enabled;
+        settings_.compression.gap_xor_enabled_ = enabled;
     }
 
     /** Enable opcode 107 (bm::set_block_bit_0runs_arithmetic) for 0runs winners at levels 7 and higher.
@@ -409,10 +440,12 @@ public:
         @param enabled False restores the native block-codec policy.
         Apply after set_compression_level(), which installs the level default.
     */
-    void set_arithmetic_coding(bool enabled) BMNOEXCEPT { arithmetic_enabled_ = enabled; }
+    void set_arithmetic_coding(bool enabled) BMNOEXCEPT
+        { settings_.compression.arithmetic_enabled_ = enabled; }
 
     /// Return the configured arithmetic option.
-    bool get_arithmetic_coding() const BMNOEXCEPT { return arithmetic_enabled_; }
+    bool get_arithmetic_coding() const BMNOEXCEPT
+        { return settings_.compression.arithmetic_enabled_; }
 
     /** Select eligible arithmetic alphabets for original and residual blocks.
         @param mode Nibble-only, byte-only, or both complete candidates.
@@ -426,45 +459,49 @@ public:
         bm::serialization_require(mode == bm::arithmetic_coding_mode::nibble ||
             mode == bm::arithmetic_coding_mode::byte ||
             mode == bm::arithmetic_coding_mode::all);
-        arithmetic_coding_mode_ = mode;
+        settings_.compression.arithmetic_coding_mode_ = mode;
     }
 
     /// Return the eligible arithmetic alphabets configured for selection.
     bm::arithmetic_coding_mode get_arithmetic_coding_mode() const BMNOEXCEPT
-        { return arithmetic_coding_mode_; }
+        { return settings_.compression.arithmetic_coding_mode_; }
 
     void set_gap_route_diagnostics(bool enabled) BMNOEXCEPT
-        { gap_route_diagnostics_ = enabled; }
+        { settings_.gap_route_diagnostics_ = enabled; }
     const bm::gap_route_statistics& get_gap_route_statistics() const BMNOEXCEPT
         { return gap_route_stats_; }
 
     void set_sblock_correction_selection(bool enabled) BMNOEXCEPT
-        { sblock_correction_selection_ = enabled; }
+        { settings_.compression.sblock_correction_selection_ = enabled; }
     /// Large-count and selective inverse groups, enabled by presets 8..10. Ordinary routing
     /// is used with bookmarks, reference XOR or destructive serialization.
-    void set_sblock_large_options(bool enabled) BMNOEXCEPT { sblock_large_enabled_=enabled; }
+    void set_sblock_large_options(bool enabled) BMNOEXCEPT
+        { settings_.compression.sblock_large_enabled_ = enabled; }
 
     /** Enable or suppress opcode 111 (bm::set_sblock_bienc_selective).
         @param enabled Allow the extra candidate in large-group selection at
         levels 8..10. Setting the compression level restores the preset.
     */
     void set_sblock_selective_options(bool enabled) BMNOEXCEPT
-    { sblock_selective_enabled_ = enabled; }
+        { settings_.compression.sblock_selective_enabled_ = enabled; }
 
     void set_sblock_large_inverse_limit(unsigned limit)
-    { bm::serialization_require(limit<bm::set_sub_total_bits/2);sblock_large_inverse_limit_=limit; }
+    {
+        bm::serialization_require(limit < bm::set_sub_total_bits / 2);
+        settings_.compression.sblock_large_inverse_limit_ = limit;
+    }
     void set_sblock_adaptive_options(bool enabled) BMNOEXCEPT
-        { sblock_adaptive_enabled_ = enabled; }
+        { settings_.compression.sblock_adaptive_enabled_ = enabled; }
     /// Exactly score both opcode-65 layouts; ties keep the heuristic.
     void set_block_endpoint_selection(bool enabled) BMNOEXCEPT
-        { block_endpoint_selection_ = enabled; }
+        { settings_.compression.block_endpoint_selection_ = enabled; }
 
     /// Reuse original-polarity whole-block BWT for 72/96 selection.
     /// Requires whole-block composed selection; the caller retains its policy.
     void set_bwt_shared_options(bool enabled=true) BMNOEXCEPT
     {
-        BM_ASSERT(!enabled || selection_compose_enabled_);
-        bwt_shared_enabled_=enabled;
+        BM_ASSERT(!enabled || settings_.compression.selection_compose_enabled_);
+        settings_.compression.bwt_shared_enabled_ = enabled;
     }
 
 
@@ -486,16 +523,21 @@ public:
         3=occupied-block gate, 4=source-metadata tree.
     */
     void set_sblock_wave_experiment(unsigned mode)
-        { bm::serialization_require(mode<=4); wave_experiment_=mode; }
+    {
+        bm::serialization_require(mode <= 4);
+        settings_.compression.wave_experiment_ = mode;
+    }
 
     /// Enable wave-superblock candidates and compare them with the ordinary record.
     void set_sblock_wave_options(bool enabled) BMNOEXCEPT
-        { sblock_wave_enabled_ = enabled; }
+        { settings_.compression.sblock_wave_enabled_ = enabled; }
 
     // GAP-length tolerance for sparse-superblock grouping; 14 restores legacy routing.
     void set_sblock_gap_tolerance(unsigned percent) BMNOEXCEPT
-        { BM_ASSERT(percent >= 14 && percent <= 100);
-          sblock_gap_tolerance_ = percent; }
+    {
+        BM_ASSERT(percent >= 14 && percent <= 100);
+        settings_.compression.sblock_gap_tolerance_ = percent;
+    }
 
 
     /// Enable composed step-one and step-two trials before enabling other transforms.
@@ -504,38 +546,42 @@ public:
     /// level 9/10 or enabling block selection. Zero still requires a strict win.
     void set_block_selection_bwt_min_gain(unsigned bytes)
     {
-        bm::serialization_require(selection_enabled_ && bytes <= 65535);
-        selection_bwt_min_gain_ = selection_stats_.bwt_min_gain = bytes;
+        bm::serialization_require(settings_.compression.selection_enabled_ && bytes <= 65535);
+        settings_.compression.selection_bwt_min_gain_ = bytes;
+        selection_stats_.bwt_min_gain = bytes;
     }
     /// Step-1 formula start reduction for retained chain records.
     void set_periodic_step1_start_reduction(bool enabled) BMNOEXCEPT
-        { periodic_step1_start_reduction_ = enabled; }
+        { settings_.compression.periodic_step1_start_reduction_ = enabled; }
     /// First-start metadata and bounded BIC for the remainder.
     void set_periodic_step1_first_start(bool enabled) BMNOEXCEPT
     {
-        periodic_step1_first_start_ = enabled;
-        if (enabled) periodic_step1_start_reduction_ = true;
+        settings_.compression.periodic_step1_first_start_ = enabled;
+        if (enabled)
+        {
+            settings_.compression.periodic_step1_start_reduction_ = true;
+        }
     }
     /// BIC of interleaved step-1 starts and ends.
     /// 1=fixed interleaving, 4=choose gamma or fixed per formula.
     void set_periodic_step1_interleaved(unsigned mode)
     {
         bm::serialization_require(mode == 0 || mode == 1 || mode == 4);
-        periodic_step1_interleaved_ = mode;
+        settings_.compression.periodic_step1_interleaved_ = mode;
         if (mode) set_periodic_step1_first_start(true);
     }
     const block_selection_statistics_type& get_block_selection_statistics() const BMNOEXCEPT
         { return selection_stats_; }
 
     void set_bwt_vector_index(bm::id64_t index) BMNOEXCEPT
-        { bwt_vector_index_ = index; }
+        { settings_.bwt_vector_index_ = index; }
     const bwt_statistics_type& get_bwt_statistics() const BMNOEXCEPT
         { return bwt_stats_; }
 
     /// Independent periodic-chain predictor; ordinary block wins ties.
     void set_periodic_options(const bm::periodic_options& options)
     {
-        bm::serialization_require(!bwt_enabled_ &&
+        bm::serialization_require(!settings_.compression.bwt_enabled_ &&
               options.min_step >= 1 &&
               options.min_step <= options.max_step &&
               options.max_step <= 128u && options.min_length >= 4 &&
@@ -544,11 +590,11 @@ public:
               options.order == 1 && options.trial_budget >= 1 &&
               options.trial_budget <= 65535 && options.formula_chains >= 1 &&
               options.formula_chains <= 256);
-        periodic_options_ = options;
-        periodic_enabled_ = true;
+        settings_.compression.periodic_options_ = options;
+        settings_.compression.periodic_enabled_ = true;
     }
     void set_periodic_vector_index(bm::id64_t index) BMNOEXCEPT
-        { periodic_vector_index_ = index; }
+        { settings_.periodic_vector_index_ = index; }
     const periodic_statistics_type& get_periodic_statistics() const BMNOEXCEPT
         { return periodic_stats_; }
 
@@ -556,7 +602,7 @@ public:
         Get current compression level.
     */
     unsigned get_compression_level() const BMNOEXCEPT
-        { return compression_level_; }
+        { return settings_.compression.compression_level_; }
 
 
     /**
@@ -565,7 +611,7 @@ public:
         improves compression (at some cost).
      */
     void set_bic_dynamic_range_reduce(bool flag) BMNOEXCEPT
-        { bic_drange_ = flag; }
+        { settings_.bic_drange_ = flag; }
 
     /**
         @brief Coeffcicient to help choose if bit-block should be encoded using binary interpolative coder
@@ -575,7 +621,7 @@ public:
         Default setting uses maximum comression settings.
     */
     void set_bic_coeff(float bie_bits_per_int) BMNOEXCEPT
-        { bie_bits_per_int_ = bie_bits_per_int; }
+        { settings_.bie_bits_per_int_ = bie_bits_per_int; }
 
     //@}
 
@@ -657,7 +703,7 @@ public:
         Enable/disable statistics reset on each serilaization
      */
     void allow_stat_reset(bool allow) BMNOEXCEPT
-        { allow_stat_reset_ = allow; }
+        { settings_.allow_stat_reset_ = allow; }
 
     /// Reset all accumulated compression statistics
     void reset_compression_stats() BMNOEXCEPT;
@@ -729,9 +775,11 @@ public:
     */
     void configure_xor_search(xor_sim_model_type& model, bm::xor_sim_params& params) const;
     /// Return whether this serializer requests wave gather.
-    bool gather_enabled() const BMNOEXCEPT { return xor_gather_; }
+    bool gather_enabled() const BMNOEXCEPT
+        { return settings_.compression.xor_gather_; }
     /// Return whether this serializer requests the optional runner-up search.
-    bool gather_runner_enabled() const BMNOEXCEPT { return gather_runner_up_; }
+    bool gather_runner_enabled() const BMNOEXCEPT
+        { return settings_.compression.gather_runner_up_; }
 
     /**
         Atach XOR similarity model (must be computed by the same ref vector)
@@ -745,13 +793,13 @@ public:
         Existing codecs, estimator, search bounds and wire format are unchanged.
     */
     void set_xor_candidate_trials(bool enabled) BMNOEXCEPT
-        { xor_candidate_trials_ = enabled; }
+        { settings_.compression.xor_candidate_trials_ = enabled; }
 
     /** Enable opcode 99 (bm::set_block_xor_ref8_h64) for single masked references.
         @param enabled Allow the H64 mask when strictly smaller than eight bytes.
     */
     void set_xor_ref8_h64(bool enabled) BMNOEXCEPT
-        { xor_ref8_h64_ = enabled; }
+        { settings_.compression.xor_ref8_h64_ = enabled; }
 
     /** Enable parallel-wave gather XOR trials, enabled at levels 8 and higher.
         Parallel gather records use opcode 102 (bm::set_block_xor_parallel_gather).
@@ -765,8 +813,8 @@ public:
     */
     void set_xor_gather(bool enabled, bool positive_deltas = false) BMNOEXCEPT
     {
-        xor_gather_ = enabled;
-        gather_deltas_ = positive_deltas;
+        settings_.compression.xor_gather_ = enabled;
+        settings_.compression.gather_deltas_ = positive_deltas;
     }
 
     /** Enable the experimental pooled-score runner-up trial for parallel gather.
@@ -774,7 +822,7 @@ public:
         Apply after setting the compression level and enabling reference XOR.
     */
     void set_xor_gather_runner_up(bool enabled) BMNOEXCEPT
-        { gather_runner_up_ = enabled; }
+        { settings_.compression.gather_runner_up_ = enabled; }
 
     /** @internal Borrowed view of one completed XOR trial.
         @ingroup bvserial
@@ -905,7 +953,10 @@ protected:
 
     /// Return whether the current settings allow large group replacement.
     bool use_large_sblocks() const BMNOEXCEPT
-    { return sblock_large_enabled_ && !ref_vect_ && !sb_bookmarks_ && !free_; }
+    {
+        return settings_.compression.sblock_large_enabled_ && !ref_vect_ &&
+               !settings_.sb_bookmarks_ && !free_;
+    }
 
     /// Upper bound on the ordinary sparse BIC trial with metadata and padding.
     static constexpr size_t sparse_trial_capacity =
@@ -1303,6 +1354,16 @@ protected:
                     unsigned i, unsigned j) BMNOEXCEPT;
 
 private:
+    bm::serializer_settings settings_; ///< Copyable encoding options.
+
+    /// Update the selection policy recorded with the local counters.
+    void sync_selection_settings() BMNOEXCEPT;
+
+    /** Copy options from @p src and clear the destination's task selection.
+        Sparse serializers bind their own XOR references separately.
+    */
+    void copy_options_from(const serializer& src) BMNOEXCEPT;
+
     buffer large_sblock_storage_; ///< Allocator-owned storage for the lazy selection workspace.
     bm::large_sblock_workspace<BV>* large_sblock_workspace_ = nullptr; ///< Constructed workspace, or null.
     /// Lazily construct and return exclusive large-superblock selection scratch.
@@ -1331,7 +1392,6 @@ private:
     bm::gap_arithmetic_encoder_workspace<allocator_type> gap_arithmetic_workspace_; ///< Retained opcode-110 trials.
     void (*arithmetic_trial_observer_)(void*, const arithmetic_trial_observation&) = nullptr; ///< Optional completed-trial callback.
     void* arithmetic_trial_context_ = nullptr; ///< Borrowed callback state.
-    bool gap_route_diagnostics_ = false;
     bm::gap_route_statistics gap_route_stats_;
     // Fixed block bounds permit an optional speculative reservation at startup.
     // Lazy allocation keeps unused codecs cheap; subsequent calls retain capacity.
@@ -1361,9 +1421,7 @@ private:
     buffer             selection_nonbwt_buffer_;
     periodic_statistics_type periodic_stats_;
     bm::periodic_search_workspace<allocator_type> periodic_workspace_; ///< Retained bounded search scratch.
-    bm::id64_t periodic_vector_index_ = 0;
     bwt_statistics_type bwt_stats_;
-    bm::id64_t bwt_vector_index_ = 0;
     bm::bwt_full_workspace<allocator_type> bwt_full_workspace_;
     buffer             transform_best_buffer_; ///< Retained best periodic/transform candidate.
     buffer             xor_trial_buffer_; ///< inner codec trial storage
@@ -1380,12 +1438,6 @@ private:
     
     allocator_type  alloc_;
     size_type*      compression_stat_;
-    bool            allow_stat_reset_ = true; ///< controls zeroing of telemetry
-    bool            gap_serial_;
-    bool            byte_order_serial_;
-
-    bool            sb_bookmarks_; ///< Bookmarks flag
-    unsigned        sb_range_;     ///< Desired bookmarks interval
 
     bm::word_t*     temp_block_;
     bool            own_temp_block_;
@@ -1413,7 +1465,6 @@ private:
     bm::word_t*               xor_tmp2_;
 
 
-    bool            bic_drange_ = true;         ///< bic dynamic range compression flag
     bm::word_t*     gap_recalc_tmp_block0_ = 0; ///< tmp area for GAP reduction
     bm::word_t*     gap_recalc_tmp_block1_ = 0; ///< tmp area for GAP reduction
     bm::word_t*     gap_ex0_tmp_block_ = 0; ///< tmp area for GAP reduction
@@ -1422,9 +1473,6 @@ private:
     bm::word_t*     idx_arr_ = 0; ///< temp space for bit-block decode into idxs
 
     bm::word_t*     try_buf_ = 0; ///< temp space for trying alternative compressors
-
-    float bie_bits_per_int_ = 2.2f; ///< default coefficient for choosing BIC coding (2.2)
-
 
     struct
     {
@@ -4485,10 +4533,6 @@ serializer<BV>::serializer(const allocator_type&   alloc,
                            bm::word_t*             temp_block)
 : alloc_(alloc),
   compression_stat_(0),
-  gap_serial_(false),
-  byte_order_serial_(true),
-  sb_bookmarks_(false),
-  sb_range_(0),
   header_flag_(0),
   ref_vect_(0),
   sim_model_(0),
@@ -4517,10 +4561,6 @@ template<class BV>
 serializer<BV>::serializer(bm::word_t*    temp_block)
 : alloc_(allocator_type()),
   compression_stat_(0),
-  gap_serial_(false),
-  byte_order_serial_(true),
-  sb_bookmarks_(false),
-  sb_range_(0),
   header_flag_(0),
   ref_vect_(0),
   sim_model_(0),
@@ -4548,6 +4588,8 @@ serializer<BV>::serializer(bm::word_t*    temp_block)
 template<class BV>
 void serializer<BV>::alloc_temp_buffers()
 {
+    // A worker can inherit accumulation mode before its first serialization.
+    reset_compression_stats();
     gap_recalc_tmp_block0_ = alloc_.alloc_bit_block(tmp_buff_alloc_factor);
     gap_recalc_tmp_block1_ = alloc_.alloc_bit_block(tmp_buff_alloc_factor);
     // TODO: merge two extra allocs with gap_recalc_tmp_block_
@@ -4650,10 +4692,39 @@ void serializer_compression_settings::init(unsigned clevel) BMNOEXCEPT
 template<class BV>
 void serializer<BV>::set_block_selection_step2_options()
 {
-    bm::serialization_require(!bwt_enabled_ && !periodic_enabled_);
-    enable_block_selection();
-    selection_stats_.bwt_min_gain = selection_bwt_min_gain_;
-    selection_stats_.composed = selection_stats_.step2 = true;
+    auto& codec = settings_.compression;
+    bm::serialization_require(!codec.bwt_enabled_ && !codec.periodic_enabled_);
+    codec.enable_block_selection();
+    sync_selection_settings();
+}
+
+template<class BV>
+void serializer<BV>::sync_selection_settings() BMNOEXCEPT
+{
+    selection_stats_.bwt_min_gain = settings_.compression.selection_bwt_min_gain_;
+    selection_stats_.composed = settings_.compression.selection_compose_enabled_;
+    selection_stats_.step2 = settings_.compression.selection_step2_enabled_;
+}
+
+template<class BV>
+void serializer<BV>::copy_options_from(const serializer& src) BMNOEXCEPT
+{
+    settings_ = src.settings_;
+    sync_selection_settings();
+    unset_chunk();
+    ref_idx_ = 0;
+}
+
+template<class BV>
+void serializer<BV>::copy_settings_from(const serializer& src)
+{
+    if (this == &src)
+    {
+        return;
+    }
+    set_ref_vectors(src.ref_vect_);
+    set_sim_model(src.sim_model_);
+    copy_options_from(src);
 }
 
 template<class BV>
@@ -4663,11 +4734,9 @@ void serializer<BV>::set_compression_level(unsigned clevel) BMNOEXCEPT
     {
         return;
     }
-    bm::serializer_compression_settings::init(clevel);
+    settings_.compression.init(clevel);
     selection_stats_ = block_selection_statistics_type();
-    selection_stats_.bwt_min_gain = selection_bwt_min_gain_;
-    selection_stats_.composed = selection_compose_enabled_;
-    selection_stats_.step2 = selection_step2_enabled_;
+    sync_selection_settings();
 }
 
 template<class DEC, class BLOCK_IDX, class Alloc>
@@ -4702,27 +4771,27 @@ void serializer<BV>::set_sparse_cutoff(unsigned cutoff) BMNOEXCEPT
 {
     BM_ASSERT(cutoff <= sparse_max_l6);
     if (cutoff <= sparse_max_l6)
-        sparse_cutoff_ = cutoff;
+        settings_.compression.sparse_cutoff_ = cutoff;
     else
-        sparse_cutoff_ = sparse_max_l6;
+        settings_.compression.sparse_cutoff_ = sparse_max_l6;
 }
 
 template<class BV>
 void serializer<BV>::gap_length_serialization(bool value) BMNOEXCEPT
 {
-    gap_serial_ = value;
+    settings_.gap_serial_ = value;
 }
 
 template<class BV>
 void serializer<BV>::byte_order_serialization(bool value) BMNOEXCEPT
 {
-    byte_order_serial_ = value;
+    settings_.byte_order_serial_ = value;
 }
 
 template<class BV>
 void serializer<BV>::set_bookmarks(bool enable, unsigned bm_interval) BMNOEXCEPT
 {
-    sb_bookmarks_ = enable;
+    settings_.sb_bookmarks_ = enable;
     if (enable)
     {
         if (bm_interval > 512)
@@ -4731,7 +4800,7 @@ void serializer<BV>::set_bookmarks(bool enable, unsigned bm_interval) BMNOEXCEPT
             if (bm_interval < 4)
                 bm_interval = 4;
     }
-    sb_range_ = bm_interval;
+    settings_.sb_range_ = bm_interval;
 }
 
 template<class BV>
@@ -4762,12 +4831,12 @@ template<class BV>
 void serializer<BV>::configure_xor_search(xor_sim_model_type& sim_model,
                                           bm::xor_sim_params& effective_params) const
 {
-    sim_model.four_candidates = xor_candidate_trials_;
+    sim_model.four_candidates = settings_.compression.xor_candidate_trials_;
     if (!effective_params.admission_max_metric)
     {
         // Level 7 admits medium-density residuals for the real codec trial.
         // The gain estimate and final complete-record comparison still apply.
-        effective_params.admission_max_metric = compression_level_ >= 7 ?
+        effective_params.admission_max_metric = get_compression_level() >= 7 ?
             unsigned(float(bm::gap_max_bits) / 2.2f) : bm::gap_max_bits / 3;
     }
 }
@@ -4815,10 +4884,10 @@ void serializer<BV>::encode_header(const BV& bv, bm::encoder& enc) BMNOEXCEPT
     else 
         header_flag_ |= BM_HM_RESIZE;
 
-    if (!byte_order_serial_) 
+    if (!settings_.byte_order_serial_)
         header_flag_ |= BM_HM_NO_BO;
 
-    if (!gap_serial_) 
+    if (!settings_.gap_serial_)
         header_flag_ |= BM_HM_NO_GAPL;
 
     #ifdef BM64ADDR
@@ -4838,13 +4907,13 @@ void serializer<BV>::encode_header(const BV& bv, bm::encoder& enc) BMNOEXCEPT
     }
     enc.put_8(header_flag_);
 
-    if (byte_order_serial_)
+    if (settings_.byte_order_serial_)
     {
         ByteOrder bo = globals<true>::byte_order();
         enc.put_8((unsigned char)bo);
     }
     // keep GAP levels information
-    if (gap_serial_)
+    if (settings_.gap_serial_)
     {
         enc.put_16(bman.glen(), bm::gap_levels);
     }
@@ -4960,7 +5029,7 @@ bool serializer<BV>::interpolated_encode_gap_block_v3(
    const bm::gap_word_t* gap_block, bm::encoder& enc, unsigned len)
 {
     const unsigned drange_gain_cutoff = 200;
-    if (!bic_drange_)
+    if (!settings_.bic_drange_)
         return false;
     encoder::position_type enc_pos0 = enc.get_pos();
 
@@ -5305,7 +5374,7 @@ void serializer<BV>::gamma_gap_block(const bm::gap_word_t* gap_block,
 
     unsigned gamma_size_bits, size_16_bits = bm::gamma_size(len-1) + 2 + (len-1) * 16;
     bool use_gamma =  false;
-    if (compression_level_ > 3)
+    if (get_compression_level() > 3)
     {
         bm::gap_survey(gap_block, gamma_size_bits);
         use_gamma = (gamma_size_bits < size_16_bits);
@@ -5382,7 +5451,7 @@ void serializer<BV>::gamma_gap_array(const bm::gap_word_t* gap_array,
 {
     unsigned char scode = inverted ? bm::set_block_arrgap_egamma_inv
                                    : bm::set_block_arrgap_egamma;
-    if (compression_level_ > 3 && arr_len > 1)
+    if (get_compression_level() > 3 && arr_len > 1)
     {        
         encoder::position_type enc_pos0 = enc.get_pos();
         {
@@ -5563,7 +5632,7 @@ serializer<BV>::find_bit_best_encoding_l5(
                             block_idx_type           nb) BMNOEXCEPT
 {
     const float bie_bits_per_int =
-        compression_level_ < 6 ? 3.75f : this->bie_bits_per_int_;
+        get_compression_level() < 6 ? 3.75f : settings_.bie_bits_per_int_;
     const unsigned bie_limit = unsigned(float(bm::gap_max_bits) / bie_bits_per_int);
     unsigned bc, ibc, gc;
 
@@ -5654,7 +5723,7 @@ serializer<BV>::find_bit_best_encoding_l5(
     // we take less for safety, because of possible +-1 error in gap-counting
     //
 
-    if ((compression_level_ >= 6) && bic_drange_) // DRange applicable tweaks
+    if ((get_compression_level() >= 6) && settings_.bic_drange_) // DRange applicable tweaks
     {
         switch (model)
         {
@@ -5688,7 +5757,7 @@ serializer<BV>::find_bit_best_encoding(
 {
     reset_models();
     
-    if (compression_level_ >= 5)
+    if (get_compression_level() >= 5)
         return find_bit_best_encoding_l5(block, sub_stat, nb);
     
     // heuristics and hard-coded rules to determine
@@ -5696,15 +5765,15 @@ serializer<BV>::find_bit_best_encoding(
     //
     add_model(bm::set_block_bit, bm::gap_max_bits); // default model (bit-block)
     
-    if (compression_level_ <= 1)
+    if (get_compression_level() <= 1)
         return bm::set_block_bit;
 
     // check if it is a very sparse block with some areas of dense areas
     bit_stat_.bit_model_0run_size_ = bm::bit_count_nonzero_size(block, bm::set_block_size);
-    if (compression_level_ <= 5)
+    if (get_compression_level() <= 5)
         add_model(bm::set_block_bit_0runs, bit_stat_.bit_model_0run_size_ * 8);
     
-    if (compression_level_ >= 2)
+    if (get_compression_level() >= 2)
     {
         bm::id64_t d0 = bit_stat_.d0 = bm::calc_block_digest0(block);
         if (!d0)
@@ -5717,7 +5786,7 @@ serializer<BV>::find_bit_best_encoding(
         if (d0 != ~0ull)
             add_model(bm::set_block_bit_digest0, bit_stat_.bit_model_d0_size_ * 8);
 
-        if (compression_level_ >= 4)
+        if (get_compression_level() >= 4)
         {
             bm::bit_block_change_bc(block, &bit_stat_.gc, &bit_stat_.bc);
         }
@@ -5740,7 +5809,7 @@ serializer<BV>::find_bit_best_encoding(
             return bm::set_block_aone;
         }
         
-        if (compression_level_ >= 3)
+        if (get_compression_level() >= 3)
         {
             unsigned arr_size =
                 unsigned(sizeof(gap_word_t) + (bit_stat_.bc * sizeof(gap_word_t)));
@@ -5750,10 +5819,10 @@ serializer<BV>::find_bit_best_encoding(
             add_model(bm::set_block_arrbit, arr_size*8); // in bits
             add_model(bm::set_block_arrbit_inv, arr_size_inv*8);
             
-            if (compression_level_ >= 4)
+            if (get_compression_level() >= 4)
             {
                 const unsigned gamma_bits_per_int = 6;
-                if (compression_level_ == 4)
+                if (get_compression_level() == 4)
                 {
                     if (bit_stat_.gc > 3 && bit_stat_.gc < bm::gap_max_buff_len)
                         add_model(bm::set_block_gap_egamma,
@@ -5792,7 +5861,7 @@ serializer<BV>::find_gap_best_encoding(const bm::gap_word_t* gap_block) BMNOEXCE
 {
     // heuristics and hard-coded rules to determi the best cmrz for GAP block
 
-    if (compression_level_ <= 2)
+    if (get_compression_level() <= 2)
         return bm::set_block_gap;
     unsigned len = bm::gap_length(gap_block);
     if (len == 2)
@@ -5800,7 +5869,7 @@ serializer<BV>::find_gap_best_encoding(const bm::gap_word_t* gap_block) BMNOEXCE
     if (1 == bm::gap_bit_count_unr(gap_block))
         return bm::set_block_bit_1bit;
 
-    if (compression_level_ == 4)
+    if (get_compression_level() == 4)
         return bm::set_block_gap_egamma;
     return bm::set_block_gap_bienc;
 }
@@ -6331,7 +6400,8 @@ template<class BV>
 void serializer<BV>::bienc_arr_sblock(const BV& bv, unsigned sb,
                                       bm::encoder& enc, int correction_mode)
 {
-    if (sblock_correction_selection_ && correction_mode == -1)
+    const auto& codec = settings_.compression;
+    if (codec.sblock_correction_selection_ && correction_mode == -1)
     {
         // Mode 2 preserves the historical gate. Trial only its opposite;
         // both use the existing opcode-68 writer and decoder contract.
@@ -6362,7 +6432,8 @@ void serializer<BV>::bienc_arr_sblock(const BV& bv, unsigned sb,
     bm::convert_sub_to_arr(bv, sb, sb_bit_idx_arr_);
     unsigned len = (unsigned)sb_bit_idx_arr_.size();
     BM_ASSERT(len);
-    if (sblock_wave_enabled_ || sblock_adaptive_enabled_ || sblock_correction_selection_)
+    if (codec.sblock_wave_enabled_ || codec.sblock_adaptive_enabled_ ||
+        codec.sblock_correction_selection_)
     {
 
         if (sblock_original_values_.capacity() < bm::gap_max_bits)
@@ -6538,12 +6609,13 @@ template<class BV>
 bool serializer<BV>::try_sblock_wave(const BV& bv, unsigned sb, unsigned len, bm::encoder& enc,
                                     unsigned char* begin, size_t rival_bytes)
 {
+    const auto& codec = settings_.compression;
     bool hierarchical = false;
     bm::sblock_wave_tree_features features;
     const bm::sblock_wave_tree_features* feature_ptr = nullptr;
     // The metadata tree and observer need source-block features in addition to
     // the positions used by the wave models.
-    if (wave_experiment_ == 4 || wave_score_observer_)
+    if (codec.wave_experiment_ == 4 || wave_score_observer_)
     {
         bm::bv_sub_survey survey;
         survey.init(nullptr, sb);
@@ -6569,14 +6641,14 @@ bool serializer<BV>::try_sblock_wave(const BV& bv, unsigned sb, unsigned len, bm
         feature_ptr = &features;
     }
     // Score complete records against the already encoded ordinary superblock.
-    auto choice = wave_experiment_ ?
+    auto choice = codec.wave_experiment_ ?
         bm::sblock_wave_shared_select(sblock_wave_model_, hier_model_,
             sblock_original_values_.data(), len, sb, rival_bytes,
-            wave_experiment_, hierarchical, wave_score_observer_, wave_score_context_,
+            codec.wave_experiment_, hierarchical, wave_score_observer_, wave_score_context_,
             feature_ptr) :
         bm::sblock_wave_adaptive_select(sblock_wave_model_,
             sblock_original_values_.data(), len, sb, rival_bytes);
-    if (wave_experiment_)
+    if (codec.wave_experiment_)
     {
         auto& h = hier_model_;
         if(hierarchical)
@@ -6626,14 +6698,15 @@ template<class BV>
 void serializer<BV>::bienc_arr_sblock_select(const BV& bv, unsigned sb,
                                              bm::encoder& enc)
 {
+    const auto& codec = settings_.compression;
     unsigned char* begin = enc.get_pos();
     bienc_arr_sblock(bv, sb, enc);
     const size_t ordinary_bytes = size_t(enc.get_pos() - begin);
     const unsigned len = unsigned(sb_bit_idx_arr_.size());
-    if (!sblock_adaptive_enabled_ ||
+    if (!codec.sblock_adaptive_enabled_ ||
         len < bm::superblock_delta_model::minimum_entries)
     {
-        if (sblock_wave_enabled_ && try_sblock_wave(bv, sb, len, enc, begin,
+        if (codec.sblock_wave_enabled_ && try_sblock_wave(bv, sb, len, enc, begin,
                                                       ordinary_bytes))
             return;
         return;
@@ -6701,7 +6774,7 @@ void serializer<BV>::bienc_arr_sblock_select(const BV& bv, unsigned sb,
             best_bytes = trial.size();
         }
     } // for si
-    if (sblock_wave_enabled_ && try_sblock_wave(bv, sb, len, enc, begin,
+    if (codec.sblock_wave_enabled_ && try_sblock_wave(bv, sb, len, enc, begin,
                           best_bytes))
         return;
     if (best_bytes < ordinary_bytes)
@@ -6722,7 +6795,7 @@ serializer<BV>::interpolated_arr_bit_block_v3(bm::encoder& enc,
                                               const bm::word_t* block,
                                               bool inverted)
 {
-    BM_ASSERT(bic_drange_);
+    BM_ASSERT(settings_.bic_drange_);
 
     bm::gap_word_t* arr_tmp = (bm::gap_word_t*) gap_recalc_tmp_block0_;
     bm::gap_word_t* arr_s = (bm::gap_word_t*) gap_recalc_tmp_block1_;
@@ -6868,7 +6941,7 @@ serializer<BV>::interpolated_arr_bit_block_v3s(bm::encoder& enc,
         write_layout(enc, heuristic);
         encoder::position_type enc_pos1 = enc.get_pos();
         unsigned enc_size = (unsigned)(enc_pos1 - enc_pos0);
-        if (block_endpoint_selection_)
+        if (settings_.compression.block_endpoint_selection_)
         {
             // A strict byte win needs one fewer 32-bit accumulator word.
             // The opcode is outside the accumulator; ties keep the heuristic.
@@ -6934,7 +7007,7 @@ serializer<BV>::interpolated_arr_bit_block(const bm::word_t* block,
     }
 
     encoder::position_type enc_pos0 = enc.get_pos();
-    if (bic_drange_)
+    if (settings_.bic_drange_)
     {
         bool r = interpolated_arr_bit_block_v3(enc, block, inverted);
         if (r)
@@ -7159,7 +7232,7 @@ unsigned char serializer<BV>::encode_block(const bm::word_t* blk,
 {
     if (BM_IS_GAP(blk))
     {
-        if (gap_xor_enabled_)
+        if (settings_.compression.gap_xor_enabled_)
             encode_gap_xor_block(BMGAP_PTR(blk), enc);
         else
             encode_gap_block(BMGAP_PTR(blk), enc);
@@ -7246,6 +7319,7 @@ unsigned char serializer<BV>::encode_bwt_block(const bm::word_t* blk,
                 bm::word_t* transformed_out, unsigned short* primary_out,
                 const native_block_record* baseline, native_block_record* transformed_baseline)
 {
+    const auto& codec = settings_.compression;
     BM_ASSERT(!BM_IS_GAP(blk));
     const auto begin = enc.get_pos();
     size_type stats_before[256], stats_plain[256];
@@ -7264,7 +7338,10 @@ unsigned char serializer<BV>::encode_bwt_block(const bm::word_t* blk,
     if (type) return type;
     ::memcpy(stats_plain, compression_stat_, sizeof(stats_plain));
     ++bwt_stats_.eligible;
-    if ((bwt_stats_.eligible - 1) % bwt_options_.sample) return 0;
+    if ((bwt_stats_.eligible - 1) % codec.bwt_options_.sample)
+    {
+        return 0;
+    }
 
     const size_t plain_size = size_t(enc.get_pos() - begin);
     ++bwt_stats_.evaluated;
@@ -7276,7 +7353,7 @@ unsigned char serializer<BV>::encode_bwt_block(const bm::word_t* blk,
     BM_DECLARE_TEMP_BLOCK(transformed)
     unsigned short full_primary = 0;
     const bool diagnostics = BM_SERIALIZATION_DIAGNOSTICS &&
-                             bwt_options_.diagnostics;
+                             codec.bwt_options_.diagnostics;
 #if BM_SERIALIZATION_DIAGNOSTICS
     typedef std::chrono::steady_clock bwt_clock;
     bwt_clock::time_point transform_start;
@@ -7366,10 +7443,11 @@ unsigned char serializer<BV>::encode_bwt_block(const bm::word_t* blk,
     trial.set_pos(tail);
     trial.put_8(bm::set_block_bwt_full_post);
     trial.put_16(full_primary);
-    if (diagnostics || selection_enabled_)
+    if (diagnostics || codec.selection_enabled_)
     {
         bm::bwt_block_observation b;
-        b.vector = bwt_vector_index_; b.block = nb;
+        b.vector = settings_.bwt_vector_index_;
+        b.block = nb;
         b.baseline = unsigned(plain_size); b.payload = unsigned(payload_size);
         b.candidate = unsigned(trial.size());
         b.selected = unsigned(bm::min_value(plain_size, trial.size()));
@@ -7413,6 +7491,7 @@ unsigned char serializer<BV>::encode_selection_block(
     block_idx_type nb, bm::encoder& enc, unsigned char* prepared,
     const size_type* prior, unsigned shared_meta_bits, residual_layout* alternate)
 {
+    const auto& codec = settings_.compression;
     BM_ASSERT(!BM_IS_GAP(blk));
     BM_ASSERT(!prepared || prior);
     const bm::id64_t transforms_before = bwt_full_transforms_;
@@ -7459,7 +7538,7 @@ unsigned char serializer<BV>::encode_selection_block(
     unsigned best_padding = enc.retained_padding();
     const unsigned periodic_padding = best_padding;
     ::memcpy(selection_best_buffer_.data(), begin, b.periodic);
-    if (selection_bwt_min_gain_)
+    if (codec.selection_bwt_min_gain_)
     {
         if (selection_nonbwt_buffer_.size() < b.periodic)
             selection_nonbwt_buffer_.resize(b.periodic, false);
@@ -7476,7 +7555,7 @@ unsigned char serializer<BV>::encode_selection_block(
     BM_DECLARE_TEMP_BLOCK(transformed)
     unsigned short primary = 0;
     native_block_record transformed_baseline = {};
-    if (selection_compose_enabled_)
+    if (codec.selection_compose_enabled_)
     {
         if (selection_transformed_buffer_.size() < native_capacity)
         {
@@ -7485,9 +7564,9 @@ unsigned char serializer<BV>::encode_selection_block(
         transformed_baseline.data = selection_transformed_buffer_.data();
     }
     type = encode_bwt_block(blk, sub_stat, nb, enc,
-                 selection_compose_enabled_ ? transformed.begin() : nullptr,
-                 selection_compose_enabled_ ? &primary : 0, &baseline,
-                 selection_compose_enabled_ ? &transformed_baseline : nullptr);
+                 codec.selection_compose_enabled_ ? transformed.begin() : nullptr,
+                 codec.selection_compose_enabled_ ? &primary : 0, &baseline,
+                 codec.selection_compose_enabled_ ? &transformed_baseline : nullptr);
 #if BM_SERIALIZATION_DIAGNOSTICS
     selection_stats_.bwt_ns += bm::id64_t(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -7511,7 +7590,7 @@ unsigned char serializer<BV>::encode_selection_block(
     }
     // Also search chains in the BWT last column, then append the BWT primary
     // index so decoding reverses the chain prediction before inverse BWT.
-    if (selection_compose_enabled_)
+    if (codec.selection_compose_enabled_)
     {
         b.previous = b.selected;
         b.composed = b.baseline;
@@ -7575,7 +7654,7 @@ unsigned char serializer<BV>::encode_selection_block(
         selection_stats_.previous_bytes += b.previous;
     }
     // An additional composed trial restricts chain spacing to two bits.
-    if (selection_step2_enabled_)
+    if (codec.selection_step2_enabled_)
     {
         b.fourway = b.selected;
         unsigned& candidate_size = b.step2;
@@ -7592,7 +7671,7 @@ unsigned char serializer<BV>::encode_selection_block(
         start = clock_type::now();
 #endif
         type = encode_periodic_block(transformed, sub_stat, nb, enc,
-                                     &step2_options_,
+                                     &codec.step2_options_,
                                      nullptr, &transformed_baseline);
 #if BM_SERIALIZATION_DIAGNOSTICS
         const bm::id64_t elapsed_ns = bm::id64_t(
@@ -7645,11 +7724,11 @@ unsigned char serializer<BV>::encode_selection_block(
     }
     // A BWT-based winner must clear the configured gain over the best
     // non-BWT record; otherwise restore its bytes, padding and statistics.
-    if (selection_bwt_min_gain_)
+    if (codec.selection_bwt_min_gain_)
     {
         b.prethreshold_selected = b.selected;
         b.prethreshold_kind = b.kind;
-        if (b.kind >= 2 && b.periodic - b.selected < selection_bwt_min_gain_)
+        if (b.kind >= 2 && b.periodic - b.selected < codec.selection_bwt_min_gain_)
         {
             enc.set_pos(begin);
             enc.memcpy(selection_nonbwt_buffer_.data(), b.periodic);
@@ -7661,7 +7740,7 @@ unsigned char serializer<BV>::encode_selection_block(
             selection_stats_.threshold_lost_bytes += b.selected - b.prethreshold_selected;
         }
     }
-    if (bwt_shared_enabled_)
+    if (codec.bwt_shared_enabled_)
     {
         const size_t shared_size = encode_bwt_shared_candidate(
                               transformed, primary, enc, b.selected, b.periodic);
@@ -7728,7 +7807,8 @@ size_t serializer<BV>::encode_bwt_shared_candidate(
     trial.put_8(bm::set_block_bwt_unpacked);
     bm::bwt_bic_encoder<allocator_type>::encode(trial, transformed, primary, block_positions_);
     size_t selected = comparison_size;
-    if (trial.size() < selected && nonbwt_size >= trial.size() + selection_bwt_min_gain_)
+    if (trial.size() < selected &&
+        nonbwt_size >= trial.size() + settings_.compression.selection_bwt_min_gain_)
     {
         selected = trial.size();
         enc.set_pos(begin); enc.memcpy(bwt_unpacked_trial_buffer_.data(), selected);
@@ -7744,8 +7824,10 @@ unsigned char serializer<BV>::encode_periodic_block(
     const bm::periodic_options* override_options, native_block_record* baseline_out,
     const native_block_record* baseline)
 {
+    const auto& codec = settings_.compression;
     BM_ASSERT(!BM_IS_GAP(blk));
-    const bm::periodic_options& options = override_options ? *override_options : periodic_options_;
+    const bm::periodic_options& options =
+        override_options ? *override_options : codec.periodic_options_;
     const auto begin = enc.get_pos();
     size_type stats_before[256], stats_plain[256];
     ::memcpy(stats_before, compression_stat_, sizeof(stats_before));
@@ -7774,7 +7856,7 @@ unsigned char serializer<BV>::encode_periodic_block(
     const size_t plain_size = size_t(enc.get_pos() - begin);
     periodic_stats_.baseline_bytes += plain_size;
 
-    if (!bm::periodic_take_sample(periodic_vector_index_, unsigned(nb),
+    if (!bm::periodic_take_sample(settings_.periodic_vector_index_, unsigned(nb),
                                    options.sample))
         return 0;
     ++periodic_stats_.sampled;
@@ -7823,9 +7905,9 @@ unsigned char serializer<BV>::encode_periodic_block(
                 break;
             }
         } // for i
-        const bool reduced = periodic_step1_start_reduction_ && formula_has_step1;
-        const bool first = reduced && periodic_step1_first_start_;
-        const bool auto_formula = reduced && periodic_step1_interleaved_ == 4;
+        const bool reduced = codec.periodic_step1_start_reduction_ && formula_has_step1;
+        const bool first = reduced && codec.periodic_step1_first_start_;
+        const bool auto_formula = reduced && codec.periodic_step1_interleaved_ == 4;
         auto emit_formula = [&](unsigned mode)
         {
             trial.set_pos(tail);
@@ -7870,7 +7952,7 @@ unsigned char serializer<BV>::encode_periodic_block(
         }
         else
         {
-            const unsigned mode = reduced ? periodic_step1_interleaved_ : 0;
+            const unsigned mode = reduced ? codec.periodic_step1_interleaved_ : 0;
             bits = emit_formula(mode);
             formula_choice = mode;
         }
@@ -7898,7 +7980,8 @@ unsigned char serializer<BV>::encode_periodic_block(
     periodic_stats_.positive_blocks += periodic_stats_.positive_candidates != positive_before;
     periodic_stats_.no_candidates += !candidates_found;
     bm::periodic_order_block observation;
-    observation.vector = periodic_vector_index_; observation.block = unsigned(nb);
+    observation.vector = settings_.periodic_vector_index_;
+    observation.block = unsigned(nb);
     observation.baseline = unsigned(plain_size); observation.encoded = unsigned(best_size);
     observation.trials = unsigned(periodic_stats_.trials - trials_before);
     observation.groups = unsigned(groups.size());
@@ -7964,11 +8047,12 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
     bool try_gap, unsigned shared_meta_bits, bool allow_raw_fallback,
     residual_layout* alternate)
 {
-    if (!arithmetic_enabled_ || compression_level_ < 7 || BM_IS_GAP(blk))
+    const auto& codec = settings_.compression;
+    if (!codec.arithmetic_enabled_ || get_compression_level() < 7 || BM_IS_GAP(blk))
     {
         const auto begin = enc.get_pos();
         size_type before[256];
-        if (arithmetic_enabled_ && bm::gap_arithmetic_policy::gate(compression_level_))
+        if (codec.arithmetic_enabled_ && bm::gap_arithmetic_policy::gate(get_compression_level()))
         {
             ::memcpy(before, compression_stat_, sizeof(before));
         }
@@ -7984,7 +8068,7 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
     size_type before[256];
     ::memcpy(before, compression_stat_, sizeof(before));
     const auto begin = enc.get_pos();
-    const bool gap_first = compression_level_ == 10 && selection_enabled_;
+    const bool gap_first = get_compression_level() == 10 && codec.selection_enabled_;
     const unsigned char type = encode_native_block(blk, sub_stat, nb, enc, try_gap, gap_first);
     if (type)
     {
@@ -8048,8 +8132,9 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
             nibble_counts[i >> 4] += byte_counts[i];
         } // for i
         const unsigned run_bytes = 2 + unsigned(arithmetic_runs_.size()) * 2;
-        const unsigned first_mode = arithmetic_coding_mode_ == bm::arithmetic_coding_mode::byte ? 1u : 0u;
-        const unsigned end_mode = arithmetic_coding_mode_ == bm::arithmetic_coding_mode::nibble ? 1u : 2u;
+        const auto coding = codec.arithmetic_coding_mode_;
+        const unsigned first_mode = coding == bm::arithmetic_coding_mode::byte ? 1u : 0u;
+        const unsigned end_mode = coding == bm::arithmetic_coding_mode::nibble ? 1u : 2u;
         // Estimate each allowed alphabet before paying for an actual encode.
         // Both the primary and any alternate shared-metadata layout can admit it.
         for (unsigned mode = first_mode; mode < end_mode; ++mode)
@@ -8113,7 +8198,7 @@ unsigned char serializer<BV>::encode_selected_block(const bm::word_t* blk,
         } // for mode
     }
     // Level 7 limits opcode 106 to raw fallback, independently of opcode 110.
-    if (compression_level_ != 7 || (allow_raw_fallback && *begin == bm::set_block_bit))
+    if (get_compression_level() != 7 || (allow_raw_fallback && *begin == bm::set_block_bit))
     {
         try_block_arithmetic(blk, nb, enc, begin, best_size, before, shared_meta_bits, alternate);
     }
@@ -8168,8 +8253,9 @@ void serializer<BV>::try_block_arithmetic(const bm::word_t* blk, block_idx_type 
     bm::encoder& enc, unsigned char* begin, size_t& best_size,
     const size_type (&before)[256], unsigned shared_meta_bits, residual_layout* alternate)
 {
-    const unsigned first_mode = arithmetic_coding_mode_ == bm::arithmetic_coding_mode::byte ? 1u : 0u;
-    const unsigned end_mode = arithmetic_coding_mode_ == bm::arithmetic_coding_mode::nibble ? 1u : 2u;
+    const auto coding = settings_.compression.arithmetic_coding_mode_;
+    const unsigned first_mode = coding == bm::arithmetic_coding_mode::byte ? 1u : 0u;
+    const unsigned end_mode = coding == bm::arithmetic_coding_mode::nibble ? 1u : 2u;
     // Opcode 106 (bm::set_block_arithmetic) encodes the complete BIT block.
     // Compare actual sizes for the allowed nibble and/or byte alphabets.
     for (unsigned mode = first_mode; mode < end_mode; ++mode)
@@ -8209,24 +8295,25 @@ unsigned char serializer<BV>::encode_native_block(const bm::word_t* blk,
     const bm::bv_sub_survey& sub_stat, block_idx_type nb, bm::encoder& enc,
     bool try_gap, bool defer_transforms)
 {
+    const auto& codec = settings_.compression;
     const auto begin = enc.get_pos();
     size_type before[256];
-    if (try_gap && gap_xor_enabled_ && !BM_IS_GAP(blk))
+    if (try_gap && codec.gap_xor_enabled_ && !BM_IS_GAP(blk))
         ::memcpy(before, compression_stat_, sizeof(before));
     unsigned char type;
     if (defer_transforms || BM_IS_GAP(blk))
     {
         type = encode_block(blk, sub_stat, nb, enc);
     }
-    else if (selection_enabled_)
+    else if (codec.selection_enabled_)
     {
         type = encode_selection_block(blk, sub_stat, nb, enc);
     }
-    else if (periodic_enabled_)
+    else if (codec.periodic_enabled_)
     {
         type = encode_periodic_block(blk, sub_stat, nb, enc);
     }
-    else if (bwt_enabled_)
+    else if (codec.bwt_enabled_)
     {
         type = encode_bwt_block(blk, sub_stat, nb, enc);
     }
@@ -8235,7 +8322,7 @@ unsigned char serializer<BV>::encode_native_block(const bm::word_t* blk,
         type = encode_block(blk, sub_stat, nb, enc);
     }
     
-    if (type || BM_IS_GAP(blk) || !gap_xor_enabled_ || !try_gap)
+    if (type || BM_IS_GAP(blk) || !codec.gap_xor_enabled_ || !try_gap)
         return type;
     
     // XOR products are BIT blocks even when a compact GAP representation is
@@ -8472,11 +8559,12 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
     const bm::bv_sub_survey& sub_stat, block_idx_type nb, size_type rank,
     unsigned char* begin, const size_type* before, bm::encoder& enc)
 {
+    const auto& codec = settings_.compression;
     bm::gather_recipe recipe;
     bm::gather_shortlist shortlist;
     shortlist.size = 0;
     const bool cached = rank && sim_model_->gather.is_init() &&
-                        (!gather_runner_up_ || sim_model_->runners.is_init());
+                        (!codec.gather_runner_up_ || sim_model_->runners.is_init());
     if (cached)
     {
         const auto col = rank - 1;
@@ -8485,7 +8573,7 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
         {
             return;
         }
-        if (gather_runner_up_)
+        if (codec.gather_runner_up_)
         {
             shortlist = sim_model_->runners.get(ref_idx_, col);
         }
@@ -8494,7 +8582,7 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
     if (!cached)
     {
         bm::search_gather_waves(blk, gather_window_, recipe,
-                                gather_runner_up_ ? &shortlist : nullptr);
+                                codec.gather_runner_up_ ? &shortlist : nullptr);
         if (!recipe.mask)
         {
             return;
@@ -8525,7 +8613,7 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
     const auto target_row = ref_vect_->get_row_idx(ref_idx_);
     // Relative row IDs are usable only when every selected row follows the
     // target and each encoded positive distance fits the gamma writer.
-    bool relative = gather_deltas_;
+    bool relative = codec.gather_deltas_;
     for (unsigned wave = 0; relative && wave < 64; ++wave)
     {
         if (((mask >> wave) & 1) && row_id(recipe.slot(wave)) <= target_row)
@@ -8640,7 +8728,7 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
         if (!substitute && polarity && !inverted)
         {
             BM_ASSERT(reuse_unmodified && alternate_encoder.size());
-            BM_ASSERT(alternate.metadata_bits == (joint_wire_ ? meta_bits : ~0u));
+            BM_ASSERT(alternate.metadata_bits == (codec.joint_wire_ ? meta_bits : ~0u));
             trial.memcpy(alternate_begin, alternate_encoder.size());
             trial.retain_padding(alternate_encoder.retained_padding());
             ::memcpy(compression_stat_, alternate.stats, sizeof(alternate.stats));
@@ -8651,11 +8739,11 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
                 &alternate : nullptr;
             if (alternate_layout)
             {
-                alternate.metadata_bits = joint_wire_ ?
+                alternate.metadata_bits = codec.joint_wire_ ?
                     meta_bits + bm::word_bitcount64(mask) : ~0u;
             }
             const auto type = encode_selected_block(trial_block, sub_stat, nb,
-                trial, true, joint_wire_ ? meta_bits : ~0u, true, alternate_layout);
+                trial, true, codec.joint_wire_ ? meta_bits : ~0u, true, alternate_layout);
             if (type == bm::set_block_azero || type == bm::set_block_aone)
             {
                 trial.put_8(type == bm::set_block_azero ?
@@ -8667,7 +8755,7 @@ void serializer<BV>::encode_gather_block(const bm::word_t* blk,
         }
         // If supported by the residual codec, share its final word with the
         // row IDs and polarity flags before comparing complete record sizes.
-        if (joint_wire_ && pack_shared_xor_residual(trial, meta, meta_bits,
+        if (codec.joint_wire_ && pack_shared_xor_residual(trial, meta, meta_bits,
                                             residual_start, ref_xor_trial_buffer_.data()))
         {
             --compression_stat_[bm::set_block_xor_gather];
@@ -8691,6 +8779,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
                         const bm::bv_sub_survey& sub_stat, block_idx_type nb,
                         const block_match_chain_type& mchain, bm::encoder& enc)
 {
+    const auto& codec = settings_.compression;
     // The ordinary encoding is the safe baseline. Never write an expanded
     // XOR trial into the caller's calc_stat()-sized destination buffer.
     const size_t trial_capacity =
@@ -8753,10 +8842,10 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
         alternate.best_size = size_t(-1);
         const auto source_plane = ref_vect_->get_row_idx(recipe.ref_idx[0]);
         const auto target_plane = ref_vect_->get_row_idx(ref_idx_);
-        const bool reuse_residual = single_delta_trials_ && recipe.chain_size == 1 &&
+        const bool reuse_residual = codec.single_delta_trials_ && recipe.chain_size == 1 &&
             recipe.match != bm::e_xor_match_EQ && source_plane > target_plane &&
             source_plane - target_plane <= ~0u && recipe.xor_d64[0];
-        alternate.metadata_bits = joint_wire_ && reuse_residual ?
+        alternate.metadata_bits = codec.joint_wire_ && reuse_residual ?
             2 * bm::bit_scan_reverse(unsigned(source_plane - target_plane)) + 2 : ~0u;
         unsigned legacy_parent = 0;
         size_t reference_bytes = 5;
@@ -8784,7 +8873,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
                     trial.put_8_16_32(unsigned(ridx), bm::set_block_xor_ref8_um,
                                      bm::set_block_xor_ref16_um,
                                      bm::set_block_xor_ref32_um);
-                else if (xor_ref8_h64_ && ridx < 256 &&
+                else if (codec.xor_ref8_h64_ && ridx < 256 &&
                          bm::word_bitcount(bm::compute_h64_mask(d64)) < 7)
                 {
                     trial.put_8(bm::set_block_xor_ref8_h64);
@@ -8835,7 +8924,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
         }
         // For one later reference, also try positive row-distance metadata and
         // the configured polarity variants against the current complete winner.
-        if (single_delta_trials_ && recipe.chain_size == 1 &&
+        if (codec.single_delta_trials_ && recipe.chain_size == 1 &&
             recipe.match != bm::e_xor_match_EQ)
         {
             const auto source = ref_vect_->get_row_idx(recipe.ref_idx[0]);
@@ -8843,7 +8932,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
             const auto mask = recipe.xor_d64[0];
             if (source > target && source - target <= ~0u && mask)
             {
-                for (unsigned inverse = 0; inverse < single_delta_trials_; ++inverse)
+                for (unsigned inverse = 0; inverse < codec.single_delta_trials_; ++inverse)
                 {
                     trial.set_pos(ref_xor_trial_buffer_.data());
                     trial.put_8(bm::set_block_xor_ref_delta);
@@ -8874,7 +8963,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
                     ++compression_stat_[bm::set_block_xor_ref_delta];
                     if (!inverse && reuse_residual && alternate_encoder.size())
                     {
-                        BM_ASSERT(alternate.metadata_bits == (joint_wire_ ? meta_bits : ~0u));
+                        BM_ASSERT(alternate.metadata_bits == (codec.joint_wire_ ? meta_bits : ~0u));
                         ::memcpy(compression_stat_, alternate.stats, sizeof(alternate.stats));
                         --compression_stat_[legacy_parent];
                         // Replace the legacy parent counter with the delta parent.
@@ -8884,9 +8973,9 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
                     }
                     else
                     {
-                        encode_single(xor_tmp_block_, trial, joint_wire_ ? meta_bits : ~0u);
+                        encode_single(xor_tmp_block_, trial, codec.joint_wire_ ? meta_bits : ~0u);
                     }
-                    if (joint_wire_ && pack_shared_xor_residual(trial, meta, meta_bits,
+                    if (codec.joint_wire_ && pack_shared_xor_residual(trial, meta, meta_bits,
                                                         residual_start, ref_xor_trial_buffer_.data()))
                     {
                         --compression_stat_[bm::set_block_xor_ref_delta];
@@ -8908,7 +8997,7 @@ void serializer<BV>::encode_xor_block(const bm::word_t* blk,
             incumbent_size = best_size;
         }
     } // for candidate_idx
-    if (compression_level_ == 7 && arithmetic_enabled_ &&
+    if (get_compression_level() == 7 && codec.arithmetic_enabled_ &&
         *plain_begin == bm::set_block_bit)
     {
         ::memcpy(compression_stat_, stats_plain, sizeof(stats_plain));
@@ -8931,12 +9020,13 @@ template<class BV>
 const unsigned char* serializer<BV>::large_sblock_candidate(
     const BV& bv, unsigned sb, unsigned count, size_t& bytes)
 {
+    const auto& codec = settings_.compression;
     const unsigned span = bm::set_sub_total_bits - unsigned(sb == bm::set_top_array_size - 1);
     const unsigned zeros = span - count;
-    const bool inverse = count > span / 2 && zeros <= sblock_large_inverse_limit_;
+    const bool inverse = count > span / 2 && zeros <= codec.sblock_large_inverse_limit_;
     const bool large = inverse || (count >= bm::sblock_large_format::minimum &&
                                    count <= bm::sblock_large_format::maximum);
-    const bool selective = compression_level_ >= 8 && sblock_selective_enabled_ &&
+    const bool selective = get_compression_level() >= 8 && codec.sblock_selective_enabled_ &&
                            count > bm::gap_max_bits / 2 && count < span;
     if (!large && !selective)
     {
@@ -8971,7 +9061,7 @@ const unsigned char* serializer<BV>::large_sblock_candidate(
 
     // The FULL map is part of opcode 109 (bm::set_sblock_bienc_wave_hierarchical) when
     // wave selection is enabled by the active policy.
-    if (large && sblock_wave_enabled_ && wave_experiment_ && !inverse)
+    if (large && codec.sblock_wave_enabled_ && codec.wave_experiment_ && !inverse)
     {
         auto& full = workspace.full_blocks;
         full.clear();
@@ -9089,10 +9179,11 @@ inline
 void serializer<BV>::select_large_sblocks(const BV& bv, buffer& baseline,
                                           buffer& selected)
 {
+    const auto& codec = settings_.compression;
     // encoder::memcpy requires a spare byte even when the unchanged baseline
     // exactly fills the output. Trim the workspace to the actual record below.
     selected.resize(baseline.size() + 1, false);
-    const bool selective = compression_level_ >= 8 && sblock_selective_enabled_;
+    const bool selective = get_compression_level() >= 8 && codec.sblock_selective_enabled_;
     const unsigned minimum = selective ? bm::gap_max_bits / 2 + 1 :
                                          bm::sblock_large_format::minimum;
     if (bv.count() < minimum ||
@@ -9314,12 +9405,12 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
     BM_ASSERT(temp_block_);
     if (use_large_sblocks())
     {
-        bm::serialization_require(compression_level_ >= 5);
+        bm::serialization_require(get_compression_level() >= 5);
     }
     if (chunk_.sb_count)
     {
         bm::serialization_require(!free_ && !optimize_);
-        if (allow_stat_reset_)
+        if (settings_.allow_stat_reset_)
         {
             reset_compression_stats();
         }
@@ -9337,8 +9428,14 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
         auto& scratch = large_sblock_scratch();
         auto& baseline = scratch.baseline;
         auto& selected = scratch.selected;
-        struct restore_flag { bool& flag; ~restore_flag(){flag=true;} } guard{sblock_large_enabled_};
-        sblock_large_enabled_=false;
+        /** @internal Restore large-group selection after the baseline trial. */
+        struct restore_flag
+        {
+            bool& flag; ///< Enabled option temporarily disabled for recursion.
+            /// Re-enable selection even when the baseline encoder throws.
+            ~restore_flag() { flag = true; }
+        } guard{settings_.compression.sblock_large_enabled_};
+        settings_.compression.sblock_large_enabled_ = false;
         serialize(bv,baseline);
         select_large_sblocks(bv,baseline,selected);
         // encoder::memcpy requires a spare byte. In particular, a stream
@@ -9347,7 +9444,7 @@ bool serializer<BV>::serialize_to(const BV& bv, OUT& out)
         out.get_encoder().memcpy(selected.data(),selected.size());
         return out.flush();
     }
-    if (allow_stat_reset_)
+    if (settings_.allow_stat_reset_)
     {
         reset_compression_stats();
     }
@@ -9363,9 +9460,10 @@ template<class OUT>
 bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type from,
                                       block_idx_type to, bm::bv_sub_survey& sub_stat)
 {
+    const auto& codec = settings_.compression;
     const blocks_manager_type& bman = bv.get_blocks_manager();
     bm::encoder& enc = out.get_encoder();
-    bookmark_state sb_bookmark(sb_range_);
+    bookmark_state sb_bookmark(settings_.sb_range_);
     unsigned i_last = ~0u;
     block_idx_type i, j;
     for (i = from; i < to; ++i)
@@ -9380,7 +9478,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
             // ----------------------------------------------------
             // bookmark the stream to allow fast skip on decode
             //
-            if (sb_bookmarks_)
+            if (settings_.sb_bookmarks_)
             {
                 if (!process_bookmark(i, sb_bookmark, out))
                     return false;
@@ -9396,7 +9494,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
                 sub_stat.init((void*)&bv, i0);
 
                 bool is_sparse_sub = bman.is_sparse_sblock(
-                    i0, sparse_cutoff_, sub_stat, sblock_gap_tolerance_);
+                    i0, codec.sparse_cutoff_, sub_stat, codec.sblock_gap_tolerance_);
 
                 if (chunk_.sb_count)
                 {
@@ -9407,13 +9505,13 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
                 // Low levels avoid BIC trials at or above 40% occupancy.
                 // The survey includes all 256 slots, many of which may be empty.
                 const unsigned occupied = sub_stat.effective_blocks;
-                if (is_sparse_sub && compression_level_ <= 7 &&
+                if (is_sparse_sub && get_compression_level() <= 7 &&
                     5 * sub_stat.bv_count >= 2 * occupied * bm::gap_max_bits)
                 {
                     is_sparse_sub = false;
                 }
                 // XOR reference compression disables the sparse SUB serial.
-                if ((compression_level_ >= 5) && (ref_vect_ == 0))
+                if ((get_compression_level() >= 5) && (ref_vect_ == 0))
                 {
                     if (is_sparse_sub && sub_stat.bv_count < 65536)
                     {
@@ -9424,7 +9522,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
                             return false;
                         }
                         unsigned char* route_begin = enc.get_pos();
-                        if (sblock_adaptive_enabled_ || sblock_wave_enabled_)
+                        if (codec.sblock_adaptive_enabled_ || codec.sblock_wave_enabled_)
                             bienc_arr_sblock_select(bv, i0, enc);
                         else
                         {
@@ -9440,7 +9538,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
                             goto ordinary_block;
                         }
                         header_flag_ |= bm::BM_HM_SPARSE;
-                        if (gap_route_diagnostics_)
+                        if (settings_.gap_route_diagnostics_)
                         {
                             ++gap_route_stats_.superblocks;
                             gap_route_stats_.superblock_bytes +=
@@ -9494,7 +9592,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
         if (flag)
         {
         zero_block:
-            if (gap_route_diagnostics_ && blk && BM_IS_GAP(blk))
+            if (settings_.gap_route_diagnostics_ && blk && BM_IS_GAP(blk))
                 ++gap_route_stats_.folded_gap;
             block_idx_type next_nb = i + 1;
             if (chunk_.sb_count)
@@ -9525,7 +9623,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
             if (flag)
             {
             full_block:
-                if (gap_route_diagnostics_ && blk && BM_IS_GAP(blk))
+                if (settings_.gap_route_diagnostics_ && blk && BM_IS_GAP(blk))
                     ++gap_route_stats_.folded_gap;
                 flag = 1;
                 // Look ahead for similar blocks
@@ -9562,7 +9660,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
         }
 
         size_type gather_stats[256];
-        if (xor_gather_ && ref_vect_ && !BM_IS_GAP(blk))
+        if (codec.xor_gather_ && ref_vect_ && !BM_IS_GAP(blk))
             ::memcpy(gather_stats, compression_stat_, sizeof(gather_stats));
         unsigned char* gather_begin = enc.get_pos();
 
@@ -9582,7 +9680,7 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
                 if (mchain.match != e_no_xor_match)
                 {
                     encode_xor_block(blk, sub_stat, i, mchain, enc);
-                    if (xor_gather_ && !BM_IS_GAP(blk))
+                    if (codec.xor_gather_ && !BM_IS_GAP(blk))
                         encode_gather_block(blk, sub_stat, i, rank, gather_begin, gather_stats, enc);
                     if (free_)
                         const_cast<blocks_manager_type&>(bman).zero_block(i);
@@ -9592,16 +9690,16 @@ bool serializer<BV>::serialize_blocks(const BV& bv, OUT& out, block_idx_type fro
         }
 
         // Use the same block-codec policy as reference-XOR candidates.
-        const unsigned char* route_begin = gap_route_diagnostics_ ? enc.get_pos() : 0;
+        const unsigned char* route_begin = settings_.gap_route_diagnostics_ ? enc.get_pos() : 0;
         const unsigned char block_type = encode_selected_block(blk, sub_stat, i, enc);
         if (block_type == bm::set_block_azero)
             goto zero_block;
         if (block_type == bm::set_block_aone)
             goto full_block;
 
-        if (xor_gather_ && ref_vect_ && !BM_IS_GAP(blk))
+        if (codec.xor_gather_ && ref_vect_ && !BM_IS_GAP(blk))
             encode_gather_block(blk, sub_stat, i, rank, gather_begin, gather_stats, enc);
-        if (gap_route_diagnostics_)
+        if (settings_.gap_route_diagnostics_)
         {
             const bm::id64_t bytes = bm::id64_t(enc.get_pos() - route_begin);
             if (BM_IS_GAP(blk))
@@ -10836,8 +10934,8 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
     unsigned char* begin, const size_type* before, unsigned shared_meta_bits,
     residual_layout* alternate)
 {
-    const unsigned gate = bm::gap_arithmetic_policy::gate(compression_level_);
-    if (!arithmetic_enabled_ || !gate ||
+    const unsigned gate = bm::gap_arithmetic_policy::gate(get_compression_level());
+    if (!settings_.compression.arithmetic_enabled_ || !gate ||
         (*begin != bm::set_block_gap_bienc_v3 && *begin != bm::set_block_gap_bienc_v3s &&
          *begin != bm::set_block_gap_xor_framed))
     {
@@ -10900,7 +10998,7 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
             const size_t score = arithmetic_record_size(ws.trial.data(), candidate.size(),
                                                        candidate.retained_padding(), shared_meta_bits);
             if (score < best_score && bm::gap_arithmetic_policy::accepts(
-                    compression_level_, original_words, original_score, score))
+                    get_compression_level(), original_words, original_score, score))
             {
                 best_score = score;
                 best_size = candidate.size();
@@ -10912,7 +11010,7 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
                 const size_t score_alt = arithmetic_record_size(ws.trial.data(), candidate.size(),
                     candidate.retained_padding(), alternate->metadata_bits);
                 if (bm::gap_arithmetic_policy::accepts(
-                        compression_level_, original_words, alternate_score, score_alt))
+                        get_compression_level(), original_words, alternate_score, score_alt))
                 {
                     score_residual_layout(alternate, ws.trial.data(), candidate.size(),
                                           candidate.retained_padding(), stats);
@@ -10921,7 +11019,7 @@ void serializer<BV>::try_gap_arithmetic(const bm::word_t* blk, bm::encoder& enc,
         } // for reduced
     };
     score_chain(ws.base.data(), ws.correction0, ws.correction1, ws.inner, ws.outer);
-    if (compression_level_ == 10 && (ws.inner.count || ws.outer.count))
+    if (get_compression_level() == 10 && (ws.inner.count || ws.outer.count))
     {
         score_chain(original, 0, 0, {}, {});
     }

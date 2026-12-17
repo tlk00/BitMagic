@@ -363,10 +363,13 @@ void CheckLastBlock(bm::serializer<BV>& writer)
     assert(blob.back() == bm::set_block_end);
 }
 
-/** Check absolute XOR coordinates using the same immutable model for every fragment. */
+/** Check absolute XOR coordinates and copy settings into an independent worker.
+    @tparam BV Stress driver bitmap type with its application allocator.
+*/
 template<class BV>
 void CheckXor()
 {
+    using Writer = bm::serializer<BV>;
     BV source;
     for (unsigned i = 0; i < 1000; ++i)
     {
@@ -378,20 +381,86 @@ void CheckXor()
     refs.add(&source, 0);
     refs.add(&reference, 1);
     bm::xor_sim_model<BV> model;
-    bm::serializer<BV> writer;
+    Writer writer;
     writer.set_compression_level(8);
+    writer.set_xor_candidate_trials(false);
+    writer.set_xor_gather_runner_up(true);
+    writer.set_arithmetic_coding(false);
+    writer.set_arithmetic_coding_mode(bm::arithmetic_coding_mode::byte);
+    writer.gap_length_serialization(true);
+    writer.byte_order_serialization(false);
+    writer.set_bookmarks(true, 4);
+    writer.allow_stat_reset(false);
     writer.set_ref_vectors(&refs);
     assert(writer.compute_sim_model(model, refs, bm::xor_sim_params()));
+    assert(!model.four_candidates);
     writer.set_sim_model(&model);
     writer.set_curr_ref_idx(0);
+    unsigned main_trials = 0, local_trials = 0;
+    auto observe = [](void* context, const typename Writer::xor_trial_observation&)
+    {
+        ++*static_cast<unsigned*>(context);
+    };
+    writer.set_xor_trial_observer(observe, &main_trials);
     const auto blob = Concatenate(source, writer);
     assert(blob[0] & bm::BM_HM_HXOR);
     assert(model.matr.get(0, 1).match == bm::e_xor_match_EQ);
+    assert(main_trials && writer.get_compression_stat()[bm::set_block_ref_eq] == 2);
+    const unsigned before = main_trials;
+
+    // Neither writer's previous task should select the worker's next chunk.
+    bm::bv_serialization_planner<BV> planner(source);
+    bm::bv_serialization_chunk chunk;
+    assert(planner.next(chunk) && !chunk.last);
+    writer.set_chunk(chunk);
+    writer.set_curr_ref_idx(1);
+    Writer worker;
+    worker.set_chunk(chunk);
+    worker.set_curr_ref_idx(1);
+    worker.set_xor_trial_observer(observe, &local_trials);
+    worker.copy_settings_from(writer);
+    assert(worker.get_compression_level() == 8);
+    assert(worker.gather_enabled() && worker.gather_runner_enabled());
+    assert(!worker.get_arithmetic_coding());
+    assert(worker.get_arithmetic_coding_mode() == bm::arithmetic_coding_mode::byte);
+    bm::xor_sim_params params;
+    bm::xor_sim_model<BV> policy;
+    worker.configure_xor_search(policy, params);
+    assert(!policy.four_candidates);
+    assert(worker.get_compression_stat() != writer.get_compression_stat());
+    assert(!worker.get_compression_stat()[bm::set_block_ref_eq]);
+    typename Writer::buffer whole;
+    worker.serialize(source, whole);
+    assert(!(whole.data()[0] & bm::BM_HM_SPARSE));
+    assert(worker.get_compression_stat()[bm::set_block_ref_eq] == 2);
+    const auto local_blob = Concatenate(source, worker);
+    assert(local_blob == blob);
+    assert(worker.get_compression_stat()[bm::set_block_ref_eq] == 4);
+    assert(local_trials && main_trials == before);
+    assert(writer.get_compression_stat()[bm::set_block_ref_eq] == 2);
     bm::deserializer<BV, bm::decoder> reader;
     reader.set_ref_vectors(&refs);
     BV restored;
-    reader.deserialize(restored, blob.data());
+    reader.deserialize(restored, whole.data());
     assert(restored == source && source == reference);
+    restored.clear();
+    reader.deserialize(restored, local_blob.data());
+    assert(restored == source);
+
+    // Reuse the worker after detaching all references and changing presets.
+    Writer plain;
+    plain.set_compression_level(9);
+    plain.set_block_selection_bwt_min_gain(27);
+    worker.copy_settings_from(plain);
+    worker.copy_settings_from(worker);
+    assert(worker.get_block_selection_statistics().bwt_min_gain == 27);
+    assert(!worker.gather_runner_enabled());
+    worker.serialize(source, whole);
+    assert(!(whole.data()[0] & bm::BM_HM_HXOR));
+    typename Writer::buffer expected;
+    plain.serialize(source, expected);
+    assert(whole.size() == expected.size());
+    assert(!std::memcmp(whole.data(), expected.data(), expected.size()));
 }
 
 /** Run boundary and reuse checks. @p pedantic enables the full level sweep. */

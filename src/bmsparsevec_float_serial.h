@@ -117,6 +117,14 @@ public:
     /// @brief constructor
     sparse_vector_float_serializer() {}
 
+    /** Copy sign, exponent and mantissa settings, including the NULL preset.
+        @param src Idle source, safe for concurrent readers. Keep any borrowed
+        external XOR references and models immutable and alive during use.
+        Each component retains its own buffers, counters and observers.
+        Self-copy has no effect.
+    */
+    void copy_settings_from(const sparse_vector_float_serializer& src);
+
     /** Select one preset for sign, exponent and mantissa serialization.
         @param level Bvector compression level (0 through 10).
         Valid levels also reset the NULL override.
@@ -593,6 +601,15 @@ void sparse_vector_float_serial_layout<SV>::freemem() BMNOEXCEPT
 
 //---------------------------------------------------------------------
 //sparse_vec_float_serializer methods
+
+template<class SV>
+void sparse_vector_float_serializer<SV>::copy_settings_from(
+                                    const sparse_vector_float_serializer& src)
+{
+    signSerializer_.copy_settings_from(src.signSerializer_);
+    exponentSerializer_.copy_settings_from(src.exponentSerializer_);
+    mantissaSerializer_.copy_settings_from(src.mantissaSerializer_);
+}
 
 template<class SV>
 void sparse_vector_float_serializer<SV>::set_null_compression_level(unsigned level) BMNOEXCEPT

@@ -235,6 +235,12 @@ struct FixtureWriter : Codecs<SV>::writer
 {
     /** Disable arithmetic coding on every component after selecting the preset. */
     void disable_arithmetic_coding();
+
+    /** Check the copied L8 settings on all component encoders.
+        @param custom Expect internal XOR, an L10 NULL override and arithmetic
+        coding suppressed when true. Otherwise expect L8 defaults with XOR off.
+    */
+    void check_settings(bool custom);
 };
 
 template<class SV>
@@ -250,6 +256,65 @@ void FixtureWriter<SV>::disable_arithmetic_coding()
     {
         this->get_bv_serializer().set_arithmetic_coding(false);
     }
+}
+
+template<class SV>
+void FixtureWriter<SV>::check_settings(bool custom)
+{
+    auto check = [custom](auto& writer)
+    {
+        assert(writer.get_compression_level() == 8);
+        assert(writer.get_null_compression_level() == (custom ? 10u : 8u));
+        assert(writer.is_xor_ref() == custom);
+        assert(writer.get_bv_serializer().get_arithmetic_coding() == !custom);
+    };
+    if constexpr (std::is_same<typename SV::value_type, float>::value)
+    {
+        assert(this->signSerializer_.get_compression_level() == 8);
+        assert(this->signSerializer_.get_arithmetic_coding() == !custom);
+        check(this->exponentSerializer_);
+        check(this->mantissaSerializer_);
+    }
+    else
+    {
+        check(*this);
+    }
+}
+
+/** Compare the complete output from a configured writer and a reused worker.
+    @param source Borrowed, synchronized sparse vector with its original NULL policy.
+*/
+template<class SV>
+void CheckSettingsCopy(const SV& source)
+{
+    using C = Codecs<SV>;
+    FixtureWriter<SV> writer, worker;
+    typename C::layout expected, actual;
+    for (bool custom : {true, false})
+    {
+        writer.set_compression_level(8);
+        writer.set_xor_ref(custom);
+        writer.set_bookmarks(custom, 4);
+        if (custom)
+        {
+            writer.set_null_compression_level(10);
+            writer.disable_arithmetic_coding();
+        }
+        writer.serialize(source, expected);
+        worker.copy_settings_from(writer);
+        // Reconfiguring the original must leave the worker independent.
+        writer.set_compression_level(0);
+        writer.set_xor_ref(!custom);
+        worker.check_settings(custom);
+        worker.serialize(source, actual);
+        assert(actual.size() == expected.size());
+        assert(!std::memcmp(actual.data(), expected.data(), actual.size()));
+        SV restored(source.get_null_support());
+        typename C::reader reader;
+        reader.deserialize(restored, actual.data());
+        Sync(restored);
+        Compare(source, restored);
+    } // for custom
 }
 
 /** Verify RAM and stream serialization of a borrowed sparse vector.
@@ -628,14 +693,22 @@ void CheckNullReferences(const SV& source,
     bm::sparse_vector_serial_layout<SV> layout;
     writer.serialize(source, layout);
     assert(writer.get_bv_serializer().get_compression_stat()[bm::set_block_ref_eq] == 2);
+    bm::sparse_vector_serializer<SV> worker;
+    worker.copy_settings_from(writer);
+    writer.set_xor_ref(false);
+    bm::sparse_vector_serial_layout<SV> copy;
+    worker.serialize(source, copy);
+    assert(worker.get_bv_serializer().get_compression_stat()[bm::set_block_ref_eq] == 2);
+    assert(layout.size() == copy.size());
+    assert(!std::memcmp(layout.data(), copy.data(), copy.size()));
     SV restored(bm::use_null);
     bm::bv_ref_vector<BV> targets;
     bm::sparse_vector_deserializer<SV> reader;
-    reader.deserialize_structure(restored, layout.data());
+    reader.deserialize_structure(restored, copy.data());
     targets.add_sparse_vector(restored);
     targets.add(&donor, 100);
     reader.set_xor_ref(&targets);
-    reader.deserialize(restored, layout.data(), false);
+    reader.deserialize(restored, copy.data(), false);
     Compare(source, restored);
 
     // A substituted RSC map has independent coordinates. It must use the
@@ -778,6 +851,13 @@ void RunNullLevelFixtures(bool pedantic)
     independent.serialize(*source.get_null_bvector(), expected);
     assert(mixed.get_plane_size(row) == expected.size());
     assert(!std::memcmp(mixed.get_plane(row), expected.data(), expected.size()));
+    Writer worker;
+    worker.copy_settings_from(writer);
+    assert(!worker.get_bv_serializer().gather_enabled());
+    assert(!worker.get_bv_serializer().get_arithmetic_coding());
+    Layout copy;
+    worker.serialize(source, copy);
+    assert(SamePlane(mixed, copy, 0) && SamePlane(mixed, copy, row));
     CheckNullReferences(source, expected);
 
     // Row zero is a value plane even though a non-nullable matrix reports
@@ -793,6 +873,14 @@ void RunNullLevelFixtures(bool pedantic)
     writer.set_serialize_external_null(true);
     writer.serialize(follower, plain);
     assert(SamePlane(mixed, plain, row));
+    worker.copy_settings_from(writer);
+    assert(worker.is_serialize_external_null());
+    worker.serialize(follower, copy);
+    assert(SamePlane(mixed, copy, row));
+    writer.set_serialize_external_null(false);
+    worker.copy_settings_from(writer);
+    worker.serialize(follower, copy);
+    assert(!copy.get_plane(row));
     std::cout << "Sparse asymmetric NULL levels OK" << std::endl;
 }
 
@@ -841,12 +929,15 @@ template<class BV> void RunLevelFixtures(bool pedantic)
     check(u64); check(i64);
     R r; r.load_from(u); check(r);
     RI ri; ri.load_from(si); check(ri);
+    CheckSettingsCopy(u);
+    CheckSettingsCopy(ri);
     CheckOne(ri, 8, true, true, false, false, 10);
     S strings(bm::use_null);
     strings.set(0, ""); strings.set(65535, "alpha");
     strings.set(65536, "alphabet"); strings.set(131072, "z");
     strings.resize(210000); check(strings);
     strings.remap(); check(strings);
+    CheckSettingsCopy(strings);
     CheckOne(strings, 6, false, true, false, false, 9);
     F floats(bm::use_null); RF rsc_floats;
     const uint32_t bits[] = {0, 0x80000000u, 1, 0x007fffffu, 0x00800000u,
@@ -866,6 +957,8 @@ template<class BV> void RunLevelFixtures(bool pedantic)
         assert(FloatBits(rsc_floats.get(pos)) == bits[i]);
     }
     check(floats); check(rsc_floats);
+    CheckSettingsCopy(floats);
+    CheckSettingsCopy(rsc_floats);
     CheckOne(floats, 6, true, true, false, false, 10);
     CheckOne(rsc_floats, 10, false, true, false, false, 0);
     F no_null;
