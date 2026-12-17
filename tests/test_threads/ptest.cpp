@@ -894,12 +894,67 @@ private:
     bm::task_batch_base& batch_; ///< Original batch in assembly order.
 };
 
-/** Serialize a single immutable bvector directly through the pool named by
-    @p label. Submit chunks in both orders and concatenate in plan order.
-    Compare with sequential chunk encoding, then check full and indexed reads.
+/** Compare ordinary and indexed reads of the inclusive range [@p from, @p to]
+    in the assembled @p blob with the original @p source. The borrowed @p index
+    must have been built from this blob.
+*/
+void CheckBitVectorRange(const bvect& source, const unsigned char* blob,
+                         const bm::deserialization_index<bvect>& index,
+                         bvect::size_type from, bvect::size_type to)
+{
+    bvect expected, actual;
+    expected.copy_range(source, from, to);
+    bm::operation_deserializer<bvect> op;
+    op.deserialize_range(actual, blob, from, to);
+    assert(actual == expected);
+
+    // The indexed decoder uses the requested blocks to seek to a bookmark.
+    bvect digest, indexed;
+    digest.set_range(from >> bm::set_block_shift, to >> bm::set_block_shift);
+    bm::deserializer<bvect, bm::decoder> reader;
+    reader.set_deserialization_index_use(&index);
+    reader.set_block_digest_vector_use(&digest);
+    reader.set_range(from, to);
+    assert(reader.deserialize(indexed, blob) == index.serialized_size());
+    indexed.keep_range(from, to);
+    assert(indexed == expected);
+}
+
+/** Require a usable forward jump in the data @p chunk of @p source.
+    Check every jump against the chunk's byte interval [@p begin, @p end)
+    in the assembled @p blob and read at its target using the matching @p index.
+*/
+void CheckChunkBookmarks(const bvect& source, const unsigned char* blob,
+                         const bm::deserialization_index<bvect>& index,
+                         const bm::bv_serialization_chunk& chunk,
+                         size_t begin, size_t end)
+{
+    using Block = bvect::block_idx_type;
+    const Block first = Block(chunk.sb_from) * bm::set_sub_array_size;
+    Block limit = first + bm::set_sub_array_size - 1;
+    Block start, target, marker;
+    size_t target_pos, marker_pos;
+    unsigned jumps = 0;
+    // Search backwards. The nearest target may belong to an earlier chunk.
+    while (index.find_bookmark_target(limit, start, target, target_pos) &&
+           target >= first)
+    {
+        assert(first <= start && start < target && target <= limit);
+        assert(index.find_bookmark(start, marker, marker_pos) && marker == start);
+        assert(begin <= marker_pos && marker_pos < target_pos && target_pos < end);
+        const auto bit = bvect::size_type(target) * bm::gap_max_bits;
+        CheckBitVectorRange(source, blob, index, bit + 3, bit + bm::set_block_mask - 3);
+        ++jumps;
+        limit = target - 1;
+    } // while target
+    assert(jumps);
+}
+
+/** Submit a bit-vector plan to the running @p pool and check ordered assembly.
+    When @p dense is true, require intra-chunk bookmarks at every tested level.
 */
 template<class Pool>
-void RunBitVector(const char* label)
+void CheckBitVector(Pool& pool, bool dense)
 {
     using Writer = bm::serializer<bvect>;
     using Part = bm::bv_serialization_chunk;
@@ -912,10 +967,17 @@ void RunBitVector(const char* label)
     bvect source;
     source.resize(base + 8 * span + 10 * bm::gap_max_bits);
     source.set_range(base + span - 17, base + 4 * span + 17);
+    // Populate enough bits to exceed the sparse group limit of 65535,
+    // leaving several ordinary blocks in which to place forward jumps.
+    const unsigned samples = dense ? 2 * bm::gap_max_bits : 8192;
+    if (dense)
+    {
+        source.set(base + 5 * span - 11); // last block before the ZERO run
+    }
     std::mt19937 random(2026);
     for (unsigned group : {0u, 4u, 8u})
     {
-        for (unsigned i = 0; i < 8192; ++i)
+        for (unsigned i = 0; i < samples; ++i)
         {
             auto offset = unsigned(random() % (9 * bm::gap_max_bits));
             source.set(base + group * span + offset);
@@ -927,17 +989,18 @@ void RunBitVector(const char* label)
     planner.build_plan(std::back_inserter(chunks));
     const size_t first = base ? 1 : 0;
     assert(chunks.size() == first + 5);
+    assert(chunks[first].type == Kind::superblock);
     assert(chunks[first + 1].type == Kind::full_run && chunks[first + 1].sb_count == 3);
+    assert(chunks[first + 2].type == Kind::superblock);
     assert(chunks[first + 3].type == Kind::zero_run && chunks[first + 3].sb_count == 3);
+    assert(chunks[first + 4].type == Kind::superblock);
 
-    Pool pool;
-    pool.start(num_threads);
     Writer settings;
     std::vector<Writer::buffer> parts(chunks.size());
     for (unsigned level : {6u, 8u, 10u})
     {
         settings.set_compression_level(level);
-        settings.set_bookmarks(level == 6, 4);
+        settings.set_bookmarks(dense || level == 6, 4);
         const auto expected = serialization_chunk_test::Concatenate(source, settings);
         bm::task_batch<bv_allocator_type> batch;
         auto& tasks = batch.get_task_vector();
@@ -978,18 +1041,32 @@ void RunBitVector(const char* label)
         assert(bm::deserialize(restored, blob.data()) == blob.size());
         assert(restored.size() == source.size() && restored == source);
 
-        // Gather blocks on both sides of each FULL and ZERO run boundary.
+        // Verify the assembled index and read across every planned boundary.
         bm::deserialization_index<bvect> index;
         bm::deserializer<bvect, bm::decoder> reader;
         bvect dry, mask, digest, gathered;
         reader.set_deserialization_index_construct(&index);
         assert(reader.deserialize(dry, blob.data()) == blob.size());
         reader.unset_deserialization_index();
-        for (unsigned group : {1u, 4u, 5u, 8u})
+        size_t offset = 0;
+        for (size_t i = 0; i < chunks.size(); ++i)
         {
-            const auto boundary = base + group * span;
-            mask.set_range(boundary - bm::gap_max_bits, boundary + bm::set_block_mask);
-        } // for group
+            const auto& chunk = chunks[i];
+            if (dense && chunk.type == Kind::superblock)
+            {
+                CheckChunkBookmarks(source, blob.data(), index, chunk,
+                                    offset, offset + parts[i].size());
+            }
+            offset += parts[i].size();
+            if (!chunk.is_first())
+            {
+                const auto boundary = bvect::size_type(chunk.sb_from) * span;
+                mask.set_range(boundary - bm::gap_max_bits, boundary + bm::set_block_mask);
+                CheckBitVectorRange(source, blob.data(), index,
+                                    boundary - bm::gap_max_bits - 3,
+                                    boundary + bm::gap_max_bits + 3);
+            }
+        } // for i
         mask.build_block_digest(digest);
         reader.set_deserialization_index_use(&index);
         reader.set_block_digest_vector_use(&digest);
@@ -998,6 +1075,16 @@ void RunBitVector(const char* label)
         mask &= source;
         assert(gathered == mask);
     } // for level
+}
+
+/** Run sparse and dense bit-vector fixtures on one pool named by @p label. */
+template<class Pool>
+void RunBitVector(const char* label)
+{
+    Pool pool;
+    pool.start(num_threads);
+    CheckBitVector(pool, false);
+    CheckBitVector(pool, true);
     pool.set_stop_mode(Pool::stop_when_done);
     pool.join();
     std::cout << "Parallel bvector chunks (" << label << ") passed" << std::endl;

@@ -19,8 +19,14 @@ Build `bmptest` with CMake or run `make -C tests/test_threads` for `ptest`.
 The default workload includes both RAM checks. Select the `bvector<>` test
 with `--bvchunks`, the sparse-vector tests with `--svchunks`, or pass both.
 The bit-vector test covers long ZERO and FULL runs at compression levels 6,
-8 and 10. At level 8 it submits tasks in reverse order. It concatenates the
-results in plan order and uses an index to read across each run boundary.
+8 and 10. At level 8 it submits tasks in reverse order. After concatenating
+the results in plan order, it compares ordinary and indexed range reads
+across every chunk boundary with the original vector.
+
+The denser fixture requests bookmarks every four blocks at all three levels.
+It requires at least one usable forward jump in each data chunk, checks that
+the marker and target stay in the same chunk, and reads at each target.
+The 64-bit build also crosses the boundary at bit 2^32.
 
 ```sh
 ./tests/test_threads/ptest --bvchunks -j 4
@@ -211,7 +217,7 @@ needed for the check. Native Mac NEON builds can use:
 
 ```sh
 cmake -S . -B /tmp/bm-tests -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-DBMNEONOPT
-cmake --build /tmp/bm-tests --target bmtest bmtest64 bmptest bm_debug_allocator_test
+cmake --build /tmp/bm-tests --target bmtest bmtest64 bmptest bmptest64 bm_debug_allocator_test
 ```
 
 Executables are written to the build directory's `bin/`. Existing stress and
@@ -221,8 +227,9 @@ IDE projects under `Common Test Headers`.
 The standalone targets are `bm_debug_allocator_test`,
 `bm_serial_compression_levels`, `bm_serial_gap_normalization`,
 `bm_serial_opcode_registry`, and `bm_serial_released_compat`.
-Build the registered regression targets and `bmptest` before running CTest.
-The `parallel_bv_chunks` and `parallel_sv_chunks` tests use RAM only.
+Build the registered regression targets, `bmptest` and `bmptest64` before
+running CTest. The `parallel_bv_chunks`, `parallel_bv_chunks64` and
+`parallel_sv_chunks` tests use RAM only.
 
 ```sh
 ctest --test-dir /tmp/bm-tests --output-on-failure
