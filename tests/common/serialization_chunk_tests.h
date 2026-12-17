@@ -15,6 +15,7 @@
 #include <vector>
 #include "bmfio.h"
 #include "bmserial.h"
+#include "bmserial_profile.h"
 #include "selective_sblock_tests.h"
 
 namespace serialization_chunk_test
@@ -463,6 +464,67 @@ void CheckXor()
     assert(!std::memcmp(whole.data(), expected.data(), expected.size()));
 }
 
+/** Verify that merging separate profiles into @p merged gives the same
+    counters as direct collection into @p direct, including original IDs.
+*/
+inline
+void CheckProfileTotals(const bm::serialization_opcode_profile& direct,
+                        const bm::serialization_opcode_profile& merged)
+{
+    assert(direct.reconciles() && merged.reconciles());
+    assert(direct.blobs == merged.blobs && direct.bytes == merged.bytes);
+    assert(direct.container_bytes == merged.container_bytes);
+    assert(direct.header_bytes == merged.header_bytes && direct.records == merged.records);
+    assert(direct.id_list_bytes == merged.id_list_bytes && direct.ids == merged.ids);
+    assert(direct.id_list_ids == merged.id_list_ids);
+    assert(direct.cardinality_blobs == merged.cardinality_blobs);
+    for (unsigned op = 0; op < 256; ++op)
+    {
+        const auto& a = direct.opcode[op];
+        const auto& b = merged.opcode[op];
+        assert(a.count == b.count && a.bytes == b.bytes && a.ids == b.ids);
+    } // for op
+    for (unsigned context = 0; context < 4; ++context)
+    {
+        for (unsigned mode = 0; mode < 2; ++mode)
+        {
+            assert(direct.arithmetic_modes[context][mode] ==
+                   merged.arithmetic_modes[context][mode]);
+            assert(direct.arithmetic_0runs_modes[context][mode] ==
+                   merged.arithmetic_0runs_modes[context][mode]);
+        } // for mode
+    } // for context
+}
+
+/** Profile complete concatenated bvectors independently, then merge by addition.
+    Only complete BLOBs can be passed to the opcode collector.
+*/
+template<class BV>
+void CheckProfileMerge()
+{
+    bm::serialization_opcode_collector<BV> collector;
+    collector.set_collect_ids();
+    bm::serialization_opcode_profile direct, merged;
+    bm::serializer<BV> writer;
+    writer.set_compression_level(8);
+    bm::id64_t ids = 0;
+    for (unsigned n = 1; n <= 3; ++n)
+    {
+        BV source;
+        source.set_range(65531, 3 * 65536 + n);
+        source.set(n * bm::set_sub_total_bits + 7);
+        auto blob = Concatenate(source, writer);
+        collector.add_blob(blob.data(), blob.size(), direct);
+        bm::serialization_opcode_profile part;
+        collector.add_blob(blob.data(), blob.size(), part);
+        merged.add(part);
+        assert(part.blobs == 1 && part.ids == source.count());
+        ids += source.count();
+    } // for n
+    assert(merged.blobs == 3 && merged.ids == ids && merged.cardinalities_reconcile());
+    CheckProfileTotals(direct, merged);
+}
+
 /** Run boundary and reuse checks. @p pedantic enables the full level sweep. */
 template<class BV>
 void Run(bool pedantic)
@@ -491,6 +553,7 @@ void Run(bool pedantic)
     CheckLastBlock(writer);
     CheckGroups(writer);
     CheckXor<BV>();
+    CheckProfileMerge<BV>();
     std::cout << "Sequential chunk serialization OK" << std::endl;
 }
 

@@ -203,6 +203,7 @@ bool is_fast = false;
 #include "../common/stress_workload.h"
 
 #include "../common/sparse_serial_levels_tests.h"
+#include "../common/sparse_serial_chunk_tests.h"
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
 #include "../common/selective_sblock_tests.h"
@@ -28228,12 +28229,15 @@ int main(int argc, char *argv[])
     }
     if (is_sv_file_ser || is_file_ser || is_all)
     {
+        BVectorTestFile chunk_file("svchunks");
+        sparse_chunk_test::Run<bvect>(chunk_file.path.c_str(), is_pedantic);
         SparseVectorFileSerializationTest();
         CheckAllocLeaks(false);
         ReportTestBlockDone("-svfileser");
     }
     if (is_sv_ser || is_all)
     {
+        sparse_chunk_test::Run<bvect>(nullptr, is_pedantic);
         sparse_serial_test::RunLevelFixtures<bvect>(is_pedantic);
         sparse_serial_test::RunNullLevelFixtures<bvect>(is_pedantic);
         sparse_serial_test::RunOpcodeFixtures<bvect>();

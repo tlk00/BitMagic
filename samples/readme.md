@@ -86,6 +86,7 @@ Rank-select compressed vectors store assigned integer values compactly and use a
 | [`rscsample05`](./rscsample05) | serialization of a group of sparse vectors (data frame) using XOR compression. See also: <http://bitmagic.io/bm-xor.html> |
 | [`rscsample06`](./rscsample06) | `bm::rsc_sparse_vector<>::gather()`, random or sorted-order extraction |
 | [`rscsample07`](./rscsample07) | shared NULL plane for RSC/sparse-vector data-frame groups; serialization with skipped external NULL planes |
+| [`rscsample08`](./rscsample08) | compress one sparse vector with four threads, compare RAM and file assembly, and measure how much space the XOR filter saves on repeated data |
 
 ## String Sparse Vectors
 

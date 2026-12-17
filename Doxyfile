@@ -155,6 +155,7 @@ INPUT                  = ./src/bm.h ./src/bmfunc.h  ./src/bmsimd.h ./src/bmneon.
 ./samples/rscsample05/rscsample05.cpp \
 ./samples/rscsample06/rscsample06.cpp \
 ./samples/rscsample07/rscsample07.cpp \
+./samples/rscsample08/rscsample08.cpp \
 ./utils/inv_list/inv_list.cpp
 
 FILE_PATTERNS          = *.cpp \

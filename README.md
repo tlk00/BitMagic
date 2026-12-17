@@ -176,6 +176,8 @@ The provided stream adapter requires seeking, including header and bookmark patc
 
 [Parallel bit-vector serialization](https://github.com/tlk00/BitMagic/tree/master/samples/bvsample29) shows how three threads can compress separate chunks of one immutable `bm::bvector<>`. The current reader cannot deserialize individual chunks. Combine them in plan order before reading the vector.
 
+[Parallel sparse-vector serialization](https://github.com/tlk00/BitMagic/tree/master/samples/rscsample08) uses four C++17 threads to compress a sparse vector, then compares the results of assembling it in memory and on disk. It also shows how BitMagic's XOR filter saves space when data repeats.
+
 See [bit-vector file I/O and indexed gather](https://github.com/tlk00/BitMagic/tree/master/samples/bvsample27), [memory-mapped string retrieval](https://github.com/tlk00/BitMagic/tree/master/samples/strsvsample10), and [persistent float retrieval indexes](https://github.com/tlk00/BitMagic/tree/master/samples/svfsample05).
 
 ### Format compatibility

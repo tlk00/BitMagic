@@ -94,6 +94,11 @@ public:
     */
     bool flush();
 
+    /** Append @p count bytes from @p data directly on an unbound channel.
+        Return false on an I/O or size error. No memory is retained.
+    */
+    bool write(const unsigned char* data, size_t count);
+
     /** Replace previously encoded bytes while preserving the append position.
         @param offset First byte to replace, relative to the channel origin.
         @param data Replacement bytes, borrowed only for this call.
@@ -134,6 +139,9 @@ public:
     bool finish();
 
 private:
+    /// Submit @p count bytes at @p data to a good channel, returning I/O success.
+    bool write_bytes(const unsigned char* data, size_t count);
+
     /** Check conversion to the stream offset and transfer-count types.
         @param n Unsigned byte count or offset.
         @return True if both streamoff and streamsize can represent n.
@@ -762,16 +770,33 @@ bool streams_encoder::flush()
     if (!is_good()) return false;
     const size_t count = data_ ? enc_.size() : 0;
     if (!count) return true;
+    if (!write_bytes(data_, count))
+    {
+        return false;
+    }
+    enc_.reset();
+    return true;
+}
+
+inline
+bool streams_encoder::write(const unsigned char* data, size_t count)
+{
+    bm::serialization_require(!data_);
+    return is_good() && (!count || write_bytes(data, count));
+}
+
+inline
+bool streams_encoder::write_bytes(const unsigned char* data, size_t count)
+{
     if (!fits(count) || count > size_t(-1) - written_ ||
         !position_fits(written_ + count))
         return good_ = false;
     // Mark failure before potentially throwing stream operations.
     good_ = false;
-    stream_.write(reinterpret_cast<const char*>(data_),
+    stream_.write(reinterpret_cast<const char*>(data),
                   std::streamsize(count));
     if (!stream_.good()) return false;
     written_ += count;
-    enc_.reset();
     return good_ = true;
 }
 

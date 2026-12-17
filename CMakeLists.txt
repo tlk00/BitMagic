@@ -62,6 +62,7 @@ set(BM_HEADERS ${PROJECT_SOURCE_DIR}/src/bm.h
                ${PROJECT_SOURCE_DIR}/src/bmsparsevec_float_serial.h
                ${PROJECT_SOURCE_DIR}/src/bmsparsevec_parallel.h
                ${PROJECT_SOURCE_DIR}/src/bmsparsevec_serial.h
+               ${PROJECT_SOURCE_DIR}/src/bmsparsevec_serial_chunk.h
                ${PROJECT_SOURCE_DIR}/src/bmsparsevec_util.h
                ${PROJECT_SOURCE_DIR}/src/bmstrsparsevec.h
                ${PROJECT_SOURCE_DIR}/src/bmtask.h
@@ -254,6 +255,8 @@ add_executable(rscsample04 ${PROJECT_SOURCE_DIR}/samples/rscsample04/rscsample04
 add_executable(rscsample05 ${PROJECT_SOURCE_DIR}/samples/rscsample05/rscsample05.cpp ${BM_HEADERS})
 add_executable(rscsample06 ${PROJECT_SOURCE_DIR}/samples/rscsample06/rscsample06.cpp ${BM_HEADERS})
 add_executable(rscsample07 ${PROJECT_SOURCE_DIR}/samples/rscsample07/rscsample07.cpp ${BM_HEADERS})
+add_executable(rscsample08 ${PROJECT_SOURCE_DIR}/samples/rscsample08/rscsample08.cpp ${BM_HEADERS})
+target_link_libraries(rscsample08 PRIVATE Threads::Threads)
 
 add_executable(strsvsample01 ${PROJECT_SOURCE_DIR}/samples/strsvsample01/strsvsample01.cpp ${BM_HEADERS})
 add_executable(strsvsample02 ${PROJECT_SOURCE_DIR}/samples/strsvsample02/strsvsample02.cpp ${BM_HEADERS})

@@ -111,7 +111,8 @@ SAMPLES = \
     rscsample04 \
     rscsample05 \
     rscsample06 \
-    rscsample07
+    rscsample07 \
+    rscsample08
 
 .DEFAULT_GOAL := all
 .PHONY: all clean rebuild tagent-list $(SAMPLES)

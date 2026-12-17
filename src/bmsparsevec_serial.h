@@ -48,6 +48,10 @@ namespace bm
     \ingroup svector
  */
 
+struct sv_serialization_chunk;
+template<class SV> class sv_serialization_plan;
+template<class SV> class sv_serialization_planner;
+template<class SV> class sv_serialization_assembler;
 
 /*!
     \brief layout class for serialization buffer structure
@@ -151,6 +155,48 @@ template<typename CharType, typename BV, unsigned STR_SIZE> class str_sparse_vec
 
 // -------------------------------------------------------------------------
 
+/** @internal Common sparse-vector framing for continuous and assembled output.
+    All offsets are relative to the start of this matrix. @ingroup svserial
+*/
+struct sv_serial_framing
+{
+    static constexpr unsigned header_size = 41; ///< Versions 3 and 4.
+    static constexpr unsigned digest_pos = 21; ///< Eight-byte digest position.
+
+    /** Write present-plane @p starts to @p enc. Reuse @p scratch for BIC. */
+    template<class OffsetsVect, class ScratchVect>
+    static void offsets(bm::encoder& enc, const OffsetsVect& starts, ScratchVect& scratch);
+};
+
+template<class OffsetsVect, class ScratchVect>
+void sv_serial_framing::offsets(bm::encoder& enc, const OffsetsVect& starts,
+                                ScratchVect& scratch)
+{
+    // Present planes are in wire order. Only the largest start determines width.
+    if (starts.size() < 4 || starts.back() > bm::id_max32)
+    {
+        enc.put_8('6');
+        for (size_t i = 0; i < starts.size(); ++i)
+        {
+            enc.put_64(starts[i]);
+        } // for i
+        return;
+    }
+    const unsigned count = unsigned(starts.size());
+    scratch.resize(count);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        scratch[i] = unsigned(starts[i]);
+    } // for i
+    const unsigned lo = scratch[0], hi = scratch[count - 1];
+    enc.put_8('3');
+    enc.put_32(lo);
+    enc.put_32(hi);
+    bm::bit_out<bm::encoder> bits(enc);
+    bits.bic_encode_u32_cm(scratch.data() + 1, count - 2, lo, hi);
+    bits.flush();
+}
+
 /*! 
     \brief Serialize sparse vector into a memory buffer(s) structure
  
@@ -192,6 +238,7 @@ Remap Matrix:
 template<typename SV>
 class sparse_vector_serializer
 {
+    template<class> friend class sv_serialization_plan;
 public:
     typedef typename SV::bvector_type       bvector_type;
     typedef const bvector_type*             bvector_type_const_ptr;
@@ -217,6 +264,16 @@ public:
         counters and observers and resumes whole-vector mode. Self-copy is safe.
     */
     void copy_settings_from(const sparse_vector_serializer& src);
+
+    /** Encode one @p chunk from @p plan into reusable @p buffer.
+        Initialize this worker with plan.init_worker() before the first call.
+        The source and plan must remain unchanged. Assemble in plan order
+        before decoding. Chunk selection and temporary bindings are released
+        on return, including when encoding throws.
+    */
+    void serialize_chunk(const bm::sv_serialization_plan<SV>& plan,
+                         const bm::sv_serialization_chunk& chunk,
+                         typename bm::serializer<bvector_type>::buffer& buffer);
 
 
     /*! @name Compression settings                               */
@@ -393,6 +450,18 @@ public:
 
 protected:
     void build_xor_ref_vector(const SV& sv, bool skip_external_null);
+
+    /** Prepare the presence digest for @p sv with optional @p wire_null.
+        Return true when an externally attached NULL plane is omitted.
+    */
+    bool prepare_digest(const SV& sv, const bvector_type* wire_null);
+
+    /** Select external or compute internal @p refs and @p model for @p sv.
+        Exclude the NULL row from internal search when @p skip_null is true.
+        Returned pointers borrow this writer or the configured external bindings.
+    */
+    void prepare_xor(const SV& sv, bool skip_null, const bv_ref_vector_type*& refs,
+                     const xor_sim_model_type*& model);
 /*
     static
     void build_plane_digest(bvector_type& digest_bv, const SV& sv);
@@ -412,6 +481,12 @@ protected:
     typedef bm::heap_vector<unsigned, alloc_type, true> u32_vector_type;
     typedef bm::serializer<bvector_type>                serializer_type;
     typedef typename serializer_type::buffer            buffer_type;
+    /** Encode @p sv metadata in @p data with @p digest_offset (zero to defer). */
+    static void encode_header(unsigned char* data, const SV& sv, bm::id64_t digest_offset);
+
+    /** Save the optional @p sv string dictionary in plan-owned @p remap. */
+    void prepare_remap(const SV& sv, buffer_type& remap);
+
 private:
     sparse_vector_serializer(const sparse_vector_serializer&) = delete;
     sparse_vector_serializer& operator=(const sparse_vector_serializer&) = delete;
@@ -1963,6 +2038,102 @@ void sparse_vector_serializer<SV>::serialize(const SV&  sv,
 //
 // -------------------------------------------------------------------------
 
+template<class SV>
+void sparse_vector_serializer<SV>::encode_header(unsigned char* data, const SV& sv, bm::id64_t digest_offset)
+{
+    bm::encoder hdr(data, bm::sv_serial_framing::header_size);
+    hdr.put_8('B');
+    hdr.put_8(sv.is_compressed() ? 'C' : 'M');
+    hdr.put_8((unsigned char)bm::globals<true>::byte_order());
+    hdr.put_8(0);
+#ifdef BM64ADDR
+    hdr.put_8(4);
+#else
+    hdr.put_8(3);
+#endif
+    hdr.put_64(bm::id64_t(sv.get_bmatrix().rows()) | (1ull << 63));
+    hdr.put_64(sv.size_internal());
+    BM_ASSERT(hdr.size() == bm::sv_serial_framing::digest_pos);
+    hdr.put_64(digest_offset);
+    hdr.put_32(8);
+    hdr.put_64(sv.size());
+    BM_ASSERT(hdr.size() == bm::sv_serial_framing::header_size);
+}
+
+template<class SV>
+void sparse_vector_serializer<SV>::prepare_remap(const SV& sv, buffer_type& remap)
+{
+    if constexpr (SV::is_remap_support::value)
+    {
+        if (!sv.is_remap())
+        {
+            remap.resize(1)[0] = 'N';
+            return;
+        }
+        // The existing encoder chooses raw bytes if the sparse entries would
+        // exceed them. Allow a gamma length per row plus framing and padding.
+        const size_t rows = sv.get_remap_matrix()->rows();
+        bm::serialization_require(rows <= (size_t(-1) - 64) / 8 &&
+                                  sv.remap_size() <= size_t(-1) - 64 - rows * 8);
+        remap.resize(sv.remap_size() + rows * 8 + 64, false);
+        bm::encoder enc(remap.data(), remap.size());
+        encode_remap_matrix(enc, sv);
+        remap.shrink(enc.size());
+    }
+}
+
+template<typename SV>
+bool sparse_vector_serializer<SV>::prepare_digest(const SV& sv,
+                                                   const bvector_type* wire_null)
+{
+    const auto& matrix = sv.get_bmatrix();
+    const unsigned null_idx = unsigned(matrix.get_null_idx());
+    if (wire_null)
+    {
+        bm::serialization_require(SV::is_rsc_support::value && !sv.is_null_external() &&
+                                  !bv_ref_ptr_ && null_idx + 1 == matrix.rows());
+    }
+    const bool skip = sv.is_null_external() && !serialize_external_null_ && null_idx;
+    matrix.build_plane_digest(plane_digest_bv_);
+    if (skip)
+    {
+        plane_digest_bv_.clear_bit_no_check(null_idx);
+    }
+    plane_digest_bv_.optimize();
+    bvs_.set_ref_vectors(nullptr);
+    bvs_.serialize(plane_digest_bv_, plane_digest_buf_);
+    return skip;
+}
+
+template<typename SV>
+void sparse_vector_serializer<SV>::prepare_xor(const SV& sv, bool skip_null,
+                                              const bv_ref_vector_type*& refs,
+                                              const xor_sim_model_type*& model)
+{
+    refs = nullptr;
+    model = nullptr;
+    if (!is_xor_ref())
+    {
+        return;
+    }
+    if (bv_ref_ptr_)
+    {
+        bm::serialization_require(sim_model_ptr_ != nullptr);
+        refs = bv_ref_ptr_;
+        model = sim_model_ptr_;
+        return;
+    }
+    build_xor_ref_vector(sv, skip_null);
+    if (bv_ref_.size())
+    {
+        refs = &bv_ref_;
+        if (bvs_.compute_sim_model(sim_model_, bv_ref_, bm::xor_sim_params()))
+        {
+            model = &sim_model_;
+        }
+    }
+}
+
 template<typename SV>
 template<class OUT>
 bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
@@ -1970,12 +2141,6 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
 {
     if (!out.is_good())
         return false;
-    if (wire_null)
-    {
-        bm::serialization_require(SV::is_rsc_support::value &&
-            !sv.is_null_external() && !bv_ref_ptr_ &&
-            sv.get_bmatrix().get_null_idx() + 1 == sv.get_bmatrix().rows());
-    }
     // Every exit releases borrowed buffers and internal XOR references.
     struct guard_type
     {
@@ -1992,62 +2157,33 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
     stream_metadata_.resize(size_t(planes) * 8 + 128, false);
     const auto& matrix = sv.get_bmatrix();
     const unsigned null_idx = unsigned(matrix.get_null_idx());
-    const bool skip_null = sv.is_null_external() &&
-                          !serialize_external_null_ && null_idx;
-    matrix.build_plane_digest(plane_digest_bv_);
-    if (skip_null)
-        plane_digest_bv_.clear_bit_no_check(null_idx);
-    plane_digest_bv_.optimize();
-    bvs_.set_ref_vectors(0);
-    bvs_.serialize(plane_digest_bv_, plane_digest_buf_);
-    const unsigned header_size = 41;
-    unsigned char header[41] = {};
+    const bool skip_null = prepare_digest(sv, wire_null);
+    constexpr unsigned header_size = bm::sv_serial_framing::header_size;
+    unsigned char header[header_size] = {};
     out.bind_buffer(stream_metadata_.data(), stream_metadata_.size());
     out.get_encoder().memcpy(header, header_size);
     if (!out.flush()) return false;
     out.unbind_buffer();
-    if (is_xor_ref())
-    {
-        if (bv_ref_ptr_)
-        {
-            BM_ASSERT(sim_model_ptr_);
-            bvs_.set_ref_vectors(bv_ref_ptr_);
-            bvs_.set_sim_model(sim_model_ptr_);
-        }
-        else
-        {
-            bm::xor_sim_params params;
-            build_xor_ref_vector(sv, skip_null || wire_null);
-            if (bv_ref_.size())
-            {
-                bvs_.set_ref_vectors(&bv_ref_);
-                if (bvs_.compute_sim_model(sim_model_, bv_ref_, params))
-                {
-                    bvs_.set_sim_model(&sim_model_);
-                }
-            }
-        }
-    }
+    const bv_ref_vector_type* refs;
+    const xor_sim_model_type* model;
+    prepare_xor(sv, skip_null || wire_null, refs, model);
+    bvs_.set_ref_vectors(refs);
+    bvs_.set_sim_model(model);
     stream_offsets_.resize(0);
-    plane_off_vect_.resize(0);
-    bool wide = false;
     for (unsigned i = 0; i < planes; ++i)
     {
         const bvector_type* bv = matrix.row(i);
         if (!bv || (skip_null && i == null_idx)) continue;
         const size_t offset = out.size() - origin;
         stream_offsets_.push_back(bm::id64_t(offset));
-        wide |= offset > bm::id_max32;
-        plane_off_vect_.push_back(unsigned(offset));
         if (wire_null && i == null_idx)
         {
             // The last plane has different coordinates from all XOR sources.
             bvs_.set_ref_vectors(0);
             bv = wire_null;
         }
-        else if (is_xor_ref())
+        else if (refs)
         {
-            const auto* refs = bv_ref_ptr_ ? bv_ref_ptr_ : &bv_ref_;
             bvs_.set_curr_ref_idx(unsigned(refs->find_bv(bv)));
         }
         if (!serialize_plane(*bv, i, null_idx, out))
@@ -2065,35 +2201,12 @@ bool sparse_vector_serializer<SV>::serialize(const SV& sv, OUT& out,
     if (!out.flush()) return false;
     out.unbind_buffer();
     out.bind_buffer(stream_metadata_.data(), stream_metadata_.size());
-    bm::encoder& enc = out.get_encoder();
-    if (wide || stream_offsets_.size() < 4)
+    bm::sv_serial_framing::offsets(out.get_encoder(), stream_offsets_, plane_off_vect_);
+    if (!out.flush())
     {
-        enc.put_8('6');
-        for (size_t i = 0; i < stream_offsets_.size(); ++i)
-            enc.put_64(stream_offsets_[i]);
+        return false;
     }
-    else
-    {
-        const unsigned count = unsigned(plane_off_vect_.size());
-        const unsigned lo = plane_off_vect_[0], hi = plane_off_vect_[count-1];
-        enc.put_8('3'); enc.put_32(lo); enc.put_32(hi);
-        bm::bit_out<bm::encoder> bits(enc);
-        bits.bic_encode_u32_cm(plane_off_vect_.data()+1, count-2, lo, hi);
-        bits.flush();
-    }
-    if (!out.flush()) return false;
-    bm::encoder hdr(header, header_size);
-    hdr.put_8('B'); hdr.put_8(sv.is_compressed() ? 'C' : 'M');
-    hdr.put_8((unsigned char)bm::globals<true>::byte_order());
-    hdr.put_8(0);
-#ifdef BM64ADDR
-    hdr.put_8(4); // BM64 version, at byte 4
-#else
-    hdr.put_8(3); // 32-bit version, at byte 4
-#endif
-    hdr.put_64(bm::id64_t(planes) | (1ull << 63));
-    hdr.put_64(sv.size_internal()); hdr.put_64(bm::id64_t(digest_offset));
-    hdr.put_32(8); hdr.put_64(sv.size());
+    encode_header(header, sv, bm::id64_t(digest_offset));
     return out.patch(origin, header, header_size);
 }
 
@@ -3601,5 +3714,7 @@ size_t sparse_vector_deserialization_index_deserializer<BV>::deserialize_from(
 }
 
 } // namespace bm
+
+#include "bmsparsevec_serial_chunk.h"
 
 #endif

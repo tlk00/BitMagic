@@ -105,6 +105,7 @@ private:
 template<typename SV>
 class sparse_vector_float_serializer
 {
+    template<class> friend class sv_serialization_plan;
 public:
     typedef typename SV::bvector_type                bvector_type;
     typedef typename
@@ -124,6 +125,14 @@ public:
         Self-copy has no effect.
     */
     void copy_settings_from(const sparse_vector_float_serializer& src);
+
+    /** Encode one sign, exponent or mantissa @p chunk from @p plan into
+        reusable @p buffer. Call plan.init_worker() first and assemble all
+        chunks in plan order before decoding.
+    */
+    void serialize_chunk(const bm::sv_serialization_plan<SV>& plan,
+                         const bm::sv_serialization_chunk& chunk,
+                         typename bm::serializer<bvector_type>::buffer& buffer);
 
     /** Select one preset for sign, exponent and mantissa serialization.
         @param level Bvector compression level (0 through 10).
@@ -601,6 +610,15 @@ void sparse_vector_float_serial_layout<SV>::freemem() BMNOEXCEPT
 
 //---------------------------------------------------------------------
 //sparse_vec_float_serializer methods
+
+template<class SV>
+void sparse_vector_float_serializer<SV>::serialize_chunk(
+                        const bm::sv_serialization_plan<SV>& plan,
+                        const bm::sv_serialization_chunk& chunk,
+                        typename bm::serializer<bvector_type>::buffer& buffer)
+{
+    plan.encode(*this, chunk, buffer);
+}
 
 template<class SV>
 void sparse_vector_float_serializer<SV>::copy_settings_from(

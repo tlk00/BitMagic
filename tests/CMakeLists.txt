@@ -6,6 +6,7 @@ set(BM_TEST_COMMON_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/common/selective_sblock_tests.h
     ${CMAKE_CURRENT_SOURCE_DIR}/common/serialization_allocator_tests.h
     ${CMAKE_CURRENT_SOURCE_DIR}/common/sparse_serial_levels_tests.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/common/sparse_serial_chunk_tests.h
     ${CMAKE_CURRENT_SOURCE_DIR}/common/stacktrace_dbg.h
     ${CMAKE_CURRENT_SOURCE_DIR}/common/test_util.h
 )

@@ -121,9 +121,18 @@ public:
     typedef BV bvector_type;
     typedef bm::bv_serialization_chunk chunk_type;
 
+    /// Create an exhausted cursor for an absent plane.
+    bv_serialization_planner() BMNOEXCEPT = default;
+
     /// Start at group zero. The source @p bv must outlive the planner.
     explicit bv_serialization_planner(const BV& bv) BMNOEXCEPT
-        : bv_(bv) { reset(); }
+        : bv_(&bv) { reset(); }
+
+    /// Return the borrowed source or null for an unbound cursor.
+    const BV* source() const BMNOEXCEPT { return bv_; }
+
+    /// Return the exclusive end in the same units as chunk.sb_from.
+    unsigned group_count() const BMNOEXCEPT { return end_; }
 
     /// Restart enumeration and locate the last allocated group.
     void reset() BMNOEXCEPT;
@@ -143,15 +152,19 @@ public:
     size_t build_plan(OutputIt out, size_t max_chunks);
 
 private:
-    const BV& bv_;  ///< Borrowed source.
-    unsigned next_; ///< First group still to emit.
-    unsigned end_;  ///< Exclusive end, at least one even for an empty vector.
+    const BV* bv_ = nullptr; ///< Borrowed source.
+    unsigned next_ = 0; ///< First group still to emit.
+    unsigned end_ = 0;  ///< Exclusive end, at least one even for an empty vector.
 };
 
 template<class BV>
 void bv_serialization_planner<BV>::reset() BMNOEXCEPT
 {
-    const auto& blocks = bv_.get_blocks_manager();
+    if (!bv_)
+    {
+        return;
+    }
+    const auto& blocks = bv_->get_blocks_manager();
     next_ = 0;
     end_ = blocks.top_block_size();
     while (end_ && !blocks.get_topblock(end_ - 1))
@@ -172,7 +185,7 @@ bool bv_serialization_planner<BV>::next(chunk_type& chunk) BMNOEXCEPT
         return false;
     }
     using kind = chunk_type::chunk_type;
-    const auto& blocks = bv_.get_blocks_manager();
+    const auto& blocks = bv_->get_blocks_manager();
     chunk.sb_from = next_;
     const auto* root = blocks.get_topblock(next_++);
     if (!root || IS_FULL_BLOCK(reinterpret_cast<const bm::word_t*>(root)))
