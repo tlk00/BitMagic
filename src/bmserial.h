@@ -2268,7 +2268,10 @@ protected:
 
     // IN supplies a RAM decoder and explicit, fallible window/seek operations.
     // All byte offsets in this traversal are relative to the current BLOB.
-    template<class IN> size_t deserialize_from(bvector_type& bv, IN& in);
+    // An enclosing sparse-vector directory can position the next plane
+    // independently, allowing a bounded reader to stop at the range end.
+    template<class IN> size_t deserialize_from(bvector_type& bv, IN& in,
+                                               bool stop_at_range = false);
 
    static bool is_skip_marker(unsigned char btype) BMNOEXCEPT;
    static bool is_bookmark_marker(unsigned char btype) BMNOEXCEPT;
@@ -12064,7 +12067,8 @@ size_t deserializer<BV, DEC>::deserialize(bvector_type&        bv,
 
 template<class BV, class DEC>
 template<class IN>
-size_t deserializer<BV, DEC>::deserialize_from(bvector_type& bv, IN& in)
+size_t deserializer<BV, DEC>::deserialize_from(bvector_type& bv, IN& in,
+                                               bool stop_at_range)
 {
     const deserialization_index_type* dindex_in = deserialization_index_in_;
     const bool digest_skip = dindex_in && block_digest_in_;
@@ -12257,7 +12261,10 @@ std::cout << "size=" << dec_last_size;
             if (nb_i > nb_to)
             {
                 early_deserialization_exit = true;
-                if (!IN::streaming) break;
+                if (!IN::streaming || stop_at_range)
+                {
+                    break;
+                }
                 if (x_ref_d64_) xor_decode(bman);
                 scan_tail = true; // parse to the physical end without storing bits
             }
@@ -13315,7 +13322,8 @@ dec_last_size = dec_size;
     }
     // The writer appends END after exhausting the logical block domain.
     // AZERO already terminates the writer; END is itself the final byte.
-    if (IN::streaming && btype != set_block_azero && btype != set_block_end)
+    if (IN::streaming && !(stop_at_range && early_deserialization_exit) &&
+        btype != set_block_azero && btype != set_block_end)
     {
         if (!in.prepare(1)) return size_t(-1);
         if (dec.get_8() != set_block_end) return size_t(-1);

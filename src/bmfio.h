@@ -514,6 +514,17 @@ public:
     template<class IN> bool deserialize(BV& bv, IN& input);
 
 private:
+    template<class SVect> friend class streams_sparse_vector_deserializer;
+
+    /** @internal Decode one plane using the retained bounded buffer.
+        @param bv Mutable destination with OR semantics.
+        @param input Borrowed input channel.
+        @param stop_at_range Allow early completion when the caller seeks
+            independently to the next plane.
+        @return True on successful decode and positioning.
+    */
+    template<class IN> bool read_plane(BV& bv, IN& input, bool stop_at_range);
+
     /** @internal Restore destination strategy and release memory on every exit.
         @tparam IN Input channel whose buffer must be unbound without throwing.
     */
@@ -593,6 +604,20 @@ public:
     */
     bool deserialize(SV& sv, std::istream& stream, const bvector_type* mask = 0);
 
+    using base_type::deserialize_range;
+    /** Restore an inclusive range of a plain numeric vector at original
+        coordinates. Preserve the logical size, even for a disjoint request.
+        @param sv Mutable non-nullable output, cleared on entry.
+        @param stream Seekable input at the object start. On success the
+            stream is positioned after the offset table.
+        @param from First requested address.
+        @param to Last requested address. May extend beyond the vector.
+        @return False on invalid range, stream failure or nonzero decoded
+            tail beyond the declared size. Unrequested blocks may be skipped.
+    */
+    bool deserialize_range(SV& sv, std::istream& stream,
+                           typename SV::size_type from, typename SV::size_type to);
+
     /** Restore a complete RSC written with a replacement presence plane.
         @param sv Writable RSC owning its NULL plane. No external XOR plan.
         @param stream Seekable input at the beginning of the RSC.
@@ -622,12 +647,13 @@ private:
         @param build Optional index construction target.
         @param digest_size Optional digest length output, valid on success.
         @param restore Per-call inverse for a transformed RSC NULL plane.
+        @param range Optional two inclusive endpoints for plain numeric input.
         @return True if the complete operation succeeded.
     */
     template<class RestoreNull = std::nullptr_t>
     bool read(SV& sv, std::istream& stream, const bvector_type* mask,
               deserialization_index_type* build, size_t* digest_size = 0,
-              RestoreNull restore = nullptr);
+              RestoreNull restore = nullptr, const typename SV::size_type* range = nullptr);
     /** Seek to a checked object-relative offset.
         @param stream Borrowed stream.
         @param origin Physical object start.
@@ -1197,6 +1223,13 @@ template<class BV>
 template<class IN>
 bool streams_deserializer<BV>::deserialize(BV& bv, IN& input)
 {
+    return read_plane(bv, input, false);
+}
+
+template<class BV>
+template<class IN>
+bool streams_deserializer<BV>::read_plane(BV& bv, IN& input, bool stop_at_range)
+{
     const size_t capacity = 8 * bm::set_block_size * sizeof(bm::word_t) + 1024;
     if (!buffer_.size()) buffer_.resize(capacity, false);
     release<IN> guard = {input, bv, bv.get_new_blocks_strat()};
@@ -1204,7 +1237,7 @@ bool streams_deserializer<BV>::deserialize(BV& bv, IN& input)
     {
         if (!input.begin(buffer_.data(), buffer_.size())) return false;
         source<IN> view(input, buffer_);
-        const size_t count = this->deserialize_from(bv, view);
+        const size_t count = this->deserialize_from(bv, view, stop_at_range);
         if (count == size_t(-1)) return input.fail();
         return input.complete();
     }
@@ -1282,6 +1315,21 @@ bool streams_sparse_vector_deserializer<SV>::deserialize(
 }
 
 template<class SV>
+bool streams_sparse_vector_deserializer<SV>::deserialize_range(
+    SV& sv, std::istream& stream, typename SV::size_type from, typename SV::size_type to)
+{
+    static_assert(!SV::is_rsc_support::value && !SV::is_remap_support::value &&
+                  SV::max_vector_size == 1, "Plain numeric sparse vector required");
+    if (from > to || to >= bm::id_max || sv.is_nullable() || sv.is_null_external() ||
+        this->bv_ref_ptr_)
+    {
+        return false;
+    }
+    const typename SV::size_type range[] = {from, to};
+    return read(sv, stream, nullptr, nullptr, nullptr, nullptr, range);
+}
+
+template<class SV>
 template<class RestoreNull>
 bool streams_sparse_vector_deserializer<SV>::deserialize_with_null(
     SV& sv, std::istream& stream, RestoreNull restore)
@@ -1306,7 +1354,8 @@ template<class SV>
 template<class RestoreNull>
 bool streams_sparse_vector_deserializer<SV>::read(
     SV& sv, std::istream& stream, const bvector_type* mask,
-    deserialization_index_type* build, size_t* digest_size, RestoreNull restore)
+    deserialization_index_type* build, size_t* digest_size, RestoreNull restore,
+    const typename SV::size_type* range)
 {
     constexpr bool transformed = !std::is_same<RestoreNull, std::nullptr_t>::value;
     struct guard_type
@@ -1315,6 +1364,7 @@ bool streams_sparse_vector_deserializer<SV>::read(
         typename base_type::bv_ref_vector_type& refs;
         ~guard_type()
         {
+            reader.unset_range();
             reader.unset_deserialization_index(); reader.unset_block_digest_vector();
             reader.set_ref_vectors(0); refs.reset();
         }
@@ -1360,6 +1410,10 @@ bool streams_sparse_vector_deserializer<SV>::read(
     bm::decoder hdr(header);
     unsigned char version = 0;
     const unsigned planes = this->load_header(hdr, sv, version);
+    if (range && this->sv_size_ > bm::id_max)
+    {
+        return false;
+    }
     if (transformed && (!this->has_logical_size_ ||
                         planes != sv.get_bmatrix().get_null_idx() + 1))
     {
@@ -1440,6 +1494,14 @@ bool streams_sparse_vector_deserializer<SV>::read(
         build->set_plane_offsets(this->off_vect_, size_t(this->digest_offset_));
     }
     this->resize_stream_target(sv, typename SV::size_type(this->sv_size_));
+    if (range)
+    {
+        if (this->plane_digest_bv_.test(sv.sv_value_slices))
+        {
+            return false;
+        }
+        reader_.set_range(range[0], range[1]);
+    }
     sv.get_bmatrix().allocate_rows(planes);
     reader_.set_ref_vectors(this->bv_ref_ptr_ ? this->bv_ref_ptr_ : &this->bv_ref_);
     const bvector_type* selection = mask;
@@ -1494,7 +1556,7 @@ bool streams_sparse_vector_deserializer<SV>::read(
         }
         if (!seek(stream, origin, offset)) return false;
         streams_decoder input(stream);
-        if (!reader_.deserialize(*bv, input)) return false;
+        if (!reader_.read_plane(*bv, input, range != nullptr)) return false;
         if constexpr (transformed)
         {
             if (null_plane)
@@ -1547,7 +1609,18 @@ bool streams_sparse_vector_deserializer<SV>::read(
                 (SV::is_rsc_support::value || sv.is_null_external())) continue;
             bvector_type* bv = sv.get_bmatrix().get_row(i);
             if (!bv) continue;
-            if (selection) bv->bit_and(*selection, bvector_type::opt_compress);
+            if (range)
+            {
+                // Check before trimming. A corrupt final block can contain
+                // bits beyond the vector even when the header size matches.
+                typename SV::size_type last;
+                if (bv->find_reverse(last) && last >= this->sv_size_)
+                {
+                    return false;
+                }
+                bv->keep_range(range[0], range[1]);
+            }
+            else if (selection) bv->bit_and(*selection, bvector_type::opt_compress);
             else if (!SV::is_rsc_support::value && this->sv_size_)
                 bv->keep_range(0, typename SV::size_type(this->sv_size_-1));
             if (this->is_final_ == bm::finalization::READONLY)

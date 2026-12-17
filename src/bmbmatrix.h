@@ -464,6 +464,7 @@ protected:
     friend class base_sparse_vector;
 
     template<class SVect> friend class sparse_vector_serializer;
+    template<class SVect> friend class sv_serialization_plan;
     template<class SVect> friend class sparse_vector_deserializer;
     template<class Val, class SV> friend class rsc_sparse_vector;
 
