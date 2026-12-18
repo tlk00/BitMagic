@@ -13,6 +13,24 @@ Common headers may depend on other common headers and library headers. Keep
 helpers used by just one driver with that driver. Some existing fixture headers
 expect types declared by their including driver; they are not standalone APIs.
 
+## Thread pool synchronization
+
+Run `./tests/test_threads/ptest --pool` or the CTest case `thread_pool`.
+The default `ptest` run includes these checks for both `std::mutex` and
+`bm::spin_lock<>`. The tests pause threads at specific queue operations
+to reproduce a submission just before graceful shutdown and two external
+producers sharing one worker. Timeouts guard against hangs.
+
+Each producer owns a separate batch. A barrier waits for earlier tasks in
+its batch, and a synchronous submission waits only for its own tasks.
+The tests also exercise a barrier that appends work. On the same pool,
+workers can enqueue asynchronous work without barriers. Synchronous nested
+submissions and waits for pending tasks throw `std::logic_error`.
+
+Finish submitting before requesting `stop_when_done`. The pool drains
+accepted tasks and rejects new pushes. Keep task storage and inputs alive
+until the tasks finish, including any accepted part of a failed submission.
+
 ## Parallel bit-vector and sparse-vector serialization
 
 Build `bmptest` with CMake or run `make -C tests/test_threads` for `ptest`.

@@ -23,7 +23,9 @@ For more information please visit:  http://bitmagic.io
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <stdexcept>
 
 #include "bmbuffer.h"
 #include "bmtask.h"
@@ -139,26 +141,31 @@ public:
     /// Push value to the back of the queue
     /// @param v - value to put in the queue
     ///
+    /// Throws std::logic_error if the pool has closed the queue.
     /// @sa push_no_lock
     ///
     void push(const value_type& v) //noexcept(bm::is_lock_noexcept<lock_type>::value)
     {
         {
             std::lock_guard<lock_type> lg(dq_lock_);
-            data_queue_.push(v);
+            push_no_lock(v);
         }
         queue_push_cond_.notify_one(); // noexcept
     }
 
     /// Push value to the back of the queue without lock protection
-    /// It is assumed that processing did not start and we are just staging
-    /// the batch
+    /// The caller must own the queue lock or have exclusive access before
+    /// processing starts. Throws std::logic_error after the queue closes.
     ///
     /// @param v - value to put in the queue
     /// @sa push
     ///
     void push_no_lock(const value_type& v)
     {
+        if (closed_.load(std::memory_order_acquire))
+        {
+            throw std::logic_error("Cannot submit tasks to a stopped pool");
+        }
         data_queue_.push(v);
     }
 
@@ -215,6 +222,7 @@ private:
 private:
     queue_type                data_queue_; ///< queue object
     mutable lock_type         dq_lock_;    ///< lock for queue
+    std::atomic_bool          closed_{false}; ///< Reject new work during shutdown.
 
     // signal structure for wait on empty queue
 protected:
@@ -251,20 +259,21 @@ public:
     enum stop_mode
     {
         no_stop = 0,          ///< keep spinning on busy-wait
-        stop_when_done = 1,   ///< stop if tsak queue is empty
+        stop_when_done = 1,   ///< stop after draining the task queue
         stop_now = 2          ///< stop right now
     };
 
 public:
+    /// Set initial mode @p sm. In drain mode tasks can be staged before start().
     thread_pool(stop_mode sm = no_stop) noexcept
         : stop_flag_(sm)
-    {}
+        { job_queue_.closed_.store(sm == stop_now, std::memory_order_relaxed); }
 
     ~thread_pool();
 
-    /** Setup the criteria for threads shutdown
-        Also notifies all threads on a new directive
-        @param sm - stop mode
+    /** Set shutdown mode @p sm and wake workers. A stop closes the queue
+        to new submissions. stop_when_done drains all accepted tasks.
+        Reset to no_stop only after join() and before restarting the pool.
     */
     void set_stop_mode(stop_mode sm) noexcept;
 
@@ -296,7 +305,10 @@ public:
 
     /// Return if thread pool is stopped by a request
     int is_stopped() const noexcept
-        { return stop_flag_.load(std::memory_order_relaxed); }
+        { return stop_flag_.load(std::memory_order_acquire); }
+
+    /// Return true when called from a worker of this particular pool.
+    bool is_worker_thread() const noexcept { return worker_pool() == this; }
 
 protected:
 
@@ -308,6 +320,9 @@ protected:
 private:
     thread_pool(const thread_pool&)=delete;
     thread_pool& operator=(const thread_pool&)=delete;
+
+    /// Return the pool serving this worker thread, or null for an external caller.
+    static const thread_pool*& worker_pool() noexcept;
 
 private:
     queue_type                job_queue_;    ///< queue (thread sync)
@@ -336,14 +351,25 @@ public:
 public:
     thread_pool_executor() {}
 
+    /** Submit @p tasks to the running @p tpool. External producers may run
+        independent batches concurrently. Barriers wait for preceding tasks
+        in this batch. @p wait_for_batch also waits for the remaining tasks.
+        A worker may only enqueue asynchronous, barrier-free work on its own
+        pool. A synchronous nested submission throws std::logic_error.
+        Keep submitted descriptors and their inputs alive until completion,
+        including on asynchronous submission failure or immediate stop.
+        A barrier may append tasks. It must stop using its descriptor pointer
+        before an append that can relocate the batch.
+    */
     static
     void run(thread_pool_type&    tpool,
              bm::task_batch_base& tasks,
              bool                  wait_for_batch);
 
     /**
-        Check if all batch jobs in the specified interval are done
-        Spin wait if not.
+        Wait for @p tasks in the inclusive interval [@p from_idx, @p to_idx]
+        on @p tpool, returning early on immediate stop. A worker cannot wait
+        for pending tasks on its own pool.
     */
     static
     void wait_for_batch_done(thread_pool_type&          tpool,
@@ -377,7 +403,10 @@ thread_pool<QValue, Lock>::~thread_pool()
 template<typename QValue, typename Lock>
 void thread_pool<QValue, Lock>::set_stop_mode(stop_mode sm) noexcept
 {
-    stop_flag_ = sm;
+    // Publish closure before asking workers to drain. A producer that already
+    // passed the check holds the queue lock until its push is visible to pop.
+    job_queue_.closed_.store(sm != no_stop, std::memory_order_release);
+    stop_flag_.store(sm, std::memory_order_release);
     job_queue_.queue_push_cond_.notify_all(); // this is noexcept
 }
 
@@ -389,6 +418,11 @@ void thread_pool<QValue, Lock>::start(unsigned tcount)
     int is_stop = stop_flag_.load(std::memory_order_relaxed);
     if (is_stop == stop_now) // immediate stop requested
         return;
+    if (is_stop == stop_when_done)
+    {
+        // A pool constructed in drain mode may have pre-staged jobs.
+        job_queue_.closed_.store(true, std::memory_order_release);
+    }
     // TODO: consider lock protect of thread_vect_ member
     for(unsigned i = 0;i < tcount; ++i)
     {
@@ -434,8 +468,16 @@ void thread_pool<QValue, Lock>::wait_empty_queue()
 // -----------------------------------------------------------------------
 
 template<typename QValue, typename Lock>
+const thread_pool<QValue, Lock>*& thread_pool<QValue, Lock>::worker_pool() noexcept
+{
+    static thread_local const thread_pool* current = nullptr;
+    return current;
+}
+
+template<typename QValue, typename Lock>
 void thread_pool<QValue, Lock>::worker_func()
 {
+    worker_pool() = this;
     const std::chrono::duration<int, std::milli> wait_duration(10);
     while(1)
     {
@@ -459,11 +501,16 @@ void thread_pool<QValue, Lock>::worker_func()
             task_done_cond_.notify_one();
             continue;
         }
-        // queue appears to be empty, check if requested to stop
-        //
-        is_stop = is_stopped();
-        if (is_stop)
+        // Only an empty pop AFTER observing drain proves the queue is done.
+        // A producer may have submitted work between a failed pop and stop.
+        if (is_stop == stop_when_done)
+        {
             return;
+        }
+        if (is_stopped())
+        {
+            continue;
+        }
 
         // enter a temporal condition wait
         //   notifications are treated as unreliable re-verified
@@ -499,22 +546,42 @@ void thread_pool_executor<TPool>::run(
     typename thread_pool_type::queue_type& qu = tpool.get_job_queue();
 
     task_batch_base::size_type batch_size = task_batch.size();
+    if (batch_size && tpool.is_worker_thread())
+    {
+        // Reject the whole submission before publishing any borrowed pointer.
+        for (size_type i = 0; i < batch_size; ++i)
+        {
+            if (wait_for_batch ||
+                task_batch.get_task(i)->flags != bm::task_descr::no_flag)
+            {
+                throw std::logic_error("A pool worker cannot wait on its own pool");
+            }
+        } // for i
+    }
     for (task_batch_base::size_type i = 0; i < batch_size; ++i)
     {
         bm::task_descr* tdescr = task_batch.get_task(i);
-        tdescr->argp = tdescr; // restore the self referenece
+        tdescr->argp = tdescr; // restore the self reference
         BM_ASSERT(!tdescr->done);
 
         if (tdescr->flags != bm::task_descr::no_flag) // barrier task ?
         {
             if (i) // wait until all previously scheduled tasks are done
             {
-                tpool.wait_empty_queue();
-                wait_for_batch_done(tpool, task_batch, 0, batch_size - 1);
+                wait_for_batch_done(tpool, task_batch, 0, i - 1);
+            }
+            if (tpool.is_stopped() == thread_pool_type::stop_now)
+            {
+                return;
             }
 
-            // run the barrier proc on the curent thread
-            tdescr->err_code = tdescr->func(tdescr->argp);
+            // A barrier may append tasks and reallocate the descriptor vector.
+            // Keep its callback alive and reacquire the descriptor by index.
+            bm::task_function_t barrier = tdescr->func;
+            const int result = barrier(tdescr);
+            tdescr = task_batch.get_task(i);
+            tdescr->argp = tdescr;
+            tdescr->err_code = result;
             tdescr->done.store(1, std::memory_order_release);
 
             // re-read the batch size, if barrier added more tasks
@@ -524,19 +591,31 @@ void thread_pool_executor<TPool>::run(
             continue;
         }
 
-        qu.push(tdescr); // locked push to the thread queue
+        try
+        {
+            qu.push(tdescr);
+        }
+        catch (...)
+        {
+            // A concurrent drain can reject a suffix. Let a synchronous
+            // caller release its batch safely when handling the exception.
+            if (wait_for_batch && i)
+            {
+                wait_for_batch_done(tpool, task_batch, 0, i - 1);
+            }
+            throw;
+        }
 
         auto is_stop = tpool.is_stopped();
         if (is_stop == thread_pool_type::stop_now)
             break; // thread pool stop requested
 
-    } // for
+    } // for i
 
 
     // implicit wait barrier for all tasks
     if (wait_for_batch && batch_size)
     {
-        tpool.wait_empty_queue();
         wait_for_batch_done(tpool, task_batch, 0, batch_size - 1);
     }
 }
@@ -557,7 +636,11 @@ void thread_pool_executor<TPool>::wait_for_batch_done(
     for (task_batch_base::size_type i = from_idx; i <= to_idx; ++i)
     {
         const bm::task_descr* tdescr = tasks.get_task(i);
-        auto done = tdescr->done.load(std::memory_order_consume);
+        auto done = tdescr->done.load(std::memory_order_acquire);
+        if (!done && tpool.is_worker_thread())
+        {
+            throw std::logic_error("A pool worker cannot wait on its own pool");
+        }
         while (!done)
         {
             auto is_stop = tpool.is_stopped();

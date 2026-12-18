@@ -48,9 +48,11 @@ For more information please visit:  http://bitmagic.io
 #include <functional>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <set>
 #include <sstream>
@@ -101,6 +103,7 @@ using namespace std;
 
 unsigned                                num_threads = 4;
 bool                                    gather_only = false;
+bool                                    pool_tests = false;
 bool                                    bv_chunks = false;
 bool                                    sv_chunks = false;
 std::filesystem::path                   chunk_directory;
@@ -126,6 +129,301 @@ typedef
 bm::thread_pool<bm::task_descr*, bm::spin_lock<bm::pad0_struct> > pool_spin_type;
 typedef
 bm::thread_pool<bm::task_descr*, std::mutex > pool_mutex_type;
+
+namespace pool_test
+{
+using Batch = bm::task_batch<bv_allocator_type>;
+constexpr auto timeout = std::chrono::seconds(5);
+
+/** @internal One-shot rendezvous. The test owns both promises until the
+    paused thread has resumed and joined. @ingroup bmtasks
+*/
+struct Gate
+{
+    std::promise<void> reached; ///< Signals arrival at the chosen event.
+    std::promise<void> resume;  ///< Released by the controlling thread.
+
+    /// Announce arrival and wait for the controller to release this thread.
+    void pause();
+    /// Wait for arrival. Fail the test if the expected event never occurs.
+    void wait();
+    /// Allow the paused thread to continue.
+    void release() { resume.set_value(); }
+};
+
+void Gate::pause()
+{
+    reached.set_value();
+    resume.get_future().wait();
+}
+
+void Gate::wait()
+{
+    const auto status = reached.get_future().wait_for(timeout);
+    assert(status == std::future_status::ready);
+}
+
+/** @internal Pause the calling thread immediately after its next queue
+    unlock. Other threads keep using the real lock. @ingroup bmtasks
+*/
+template<class Lock>
+struct GatedLock
+{
+    Lock lock_; ///< Queue mutex or spin lock.
+    inline static thread_local Gate* next = nullptr; ///< Borrowed until unlock.
+
+    /// Acquire the underlying lock.
+    void lock() { lock_.lock(); }
+    /// Release the lock before signaling the optional one-shot gate.
+    void unlock() noexcept;
+};
+
+template<class Lock>
+void GatedLock<Lock>::unlock() noexcept
+{
+    lock_.unlock();
+    if (Gate* gate = std::exchange(next, nullptr))
+    {
+        gate->pause();
+    }
+}
+
+/** Run @p batch on @p pool with the requested final @p wait. Stop the pool
+    and return false if the submitting thread gets stuck.
+*/
+template<class Pool>
+bool RunWithTimeout(Pool& pool, Batch& batch, bool wait)
+{
+    auto caller = std::async(std::launch::async, [&]
+    {
+        bm::thread_pool_executor<Pool>::run(pool, batch, wait);
+    });
+    const bool ready = caller.wait_for(timeout) == std::future_status::ready;
+    if (!ready)
+    {
+        pool.stop();
+    }
+    caller.get();
+    return ready;
+}
+
+/** Check a middle and a final barrier in both submission modes, including
+    growth of the batch from a barrier callback.
+    Return false if a barrier waits for itself or any later task.
+*/
+template<class Pool>
+bool CheckBarriers()
+{
+    for (bool wait : {true, false})
+    {
+        std::atomic<unsigned> sequence{0};
+        Batch batch;
+        auto& tasks = batch.get_task_vector();
+        tasks.reserve(4);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            tasks.emplace_back([&, i](void*)
+            {
+                const unsigned order = sequence.fetch_add(1);
+                assert(order == i);
+                if (i == 1 && wait)
+                {
+                    // Force relocation of the currently executing barrier.
+                    tasks.reserve(tasks.capacity() + 1);
+                    tasks.emplace_back([&sequence](void*)
+                    {
+                        const unsigned last = sequence.fetch_add(1);
+                        assert(last == 4);
+                        return 0;
+                    });
+                }
+                return 0;
+            });
+        } // for i
+        tasks[1].flags = bm::task_descr::barrier_any;
+        tasks[3].flags = bm::task_descr::barrier_ok;
+        Pool pool;
+        pool.start(1);
+        if (!RunWithTimeout(pool, batch, wait))
+        {
+            return false;
+        }
+        assert(sequence == (wait ? 5u : 4u));
+        for (const auto& task : tasks)
+        {
+            assert(task.done.load() && !task.err_code);
+        } // for task
+    } // for wait
+    return true;
+}
+
+/** Force the worker's failed pop, then enqueue a job and request a drain
+    before it can observe the stop flag. Return true if the job ran once.
+*/
+template<class Lock>
+bool CheckDrain()
+{
+    using Pool = bm::thread_pool<bm::task_descr*, GatedLock<Lock>>;
+    Gate empty;
+    std::atomic<unsigned> calls{0};
+    Batch warmup, jobs;
+    warmup.get_task_vector().emplace_back([&](void*)
+    {
+        GatedLock<Lock>::next = &empty;
+        return 0;
+    });
+    jobs.get_task_vector().emplace_back([&](void*)
+    {
+        ++calls;
+        return 0;
+    });
+    Pool pool;
+    pool.start(1);
+    bm::thread_pool_executor<Pool>::run(pool, warmup, false);
+    empty.wait();
+    bm::thread_pool_executor<Pool>::run(pool, jobs, false);
+    pool.set_stop_mode(Pool::stop_when_done);
+    empty.release();
+    pool.join();
+    try
+    {
+        bm::task_descr late([](void*) { return 0; });
+        pool.get_job_queue().push(&late);
+        return false;
+    }
+    catch (const std::logic_error&)
+    {
+        // A closed queue must reject further work.
+    }
+    return calls == 1 && jobs.get_task(0)->done.load() && pool.get_job_queue().empty();
+}
+
+/** Two external producers share one worker. Check a final wait or, when
+    @p barrier is set, an explicit barrier. Return true if the first producer
+    can finish while the second has both a running and a queued job.
+*/
+template<class Lock>
+bool CheckProducers(bool barrier)
+{
+    using Pool = bm::thread_pool<bm::task_descr*, GatedLock<Lock>>;
+    using Executor = bm::thread_pool_executor<Pool>;
+    Gate submitted, running;
+    Batch first, second;
+    first.get_task_vector().emplace_back([](void*) { return 0; });
+    if (barrier)
+    {
+        first.get_task_vector().emplace_back([](void*) { return 0; });
+        first.get_task(1)->flags = bm::task_descr::barrier_any;
+    }
+    auto& tasks = second.get_task_vector();
+    tasks.reserve(2);
+    tasks.emplace_back([&](void*)
+    {
+        running.pause();
+        return 0;
+    });
+    tasks.emplace_back([](void*) { return 0; });
+    Pool pool;
+    pool.start(1);
+    auto caller = std::async(std::launch::async, [&]
+    {
+        GatedLock<Lock>::next = &submitted;
+        Executor::run(pool, first, !barrier);
+    });
+    submitted.wait(); // first job enqueued, producer has not started waiting
+    Executor::run(pool, second, false);
+    running.wait();
+    assert(first.get_task(0)->done.load() && !pool.get_job_queue().empty());
+    submitted.release();
+    const bool independent = caller.wait_for(timeout) == std::future_status::ready;
+    running.release();
+    if (!independent)
+    {
+        pool.stop();
+        caller.get();
+        return false;
+    }
+    caller.get();
+    pool.set_stop_mode(Pool::stop_when_done);
+    pool.join();
+    assert(tasks[0].done.load() && tasks[1].done.load());
+    return first.get_task(first.size() - 1)->done.load();
+}
+
+/** Return true if a worker can enqueue asynchronous work on its own pool
+    and both forms of nested synchronous submission fail before enqueueing.
+*/
+template<class Pool>
+bool CheckNested()
+{
+    using Executor = bm::thread_pool_executor<Pool>;
+    Batch parent, nested, child;
+    auto& tasks = nested.get_task_vector();
+    tasks.emplace_back([](void*) { return 0; });
+    tasks.emplace_back([](void*) { return 0; });
+    child.get_task_vector().emplace_back([](void*) { return 0; });
+    Pool pool;
+    parent.get_task_vector().emplace_back([&](void*)
+    {
+        for (bool wait : {true, false})
+        {
+            if (!wait)
+            {
+                tasks[1].flags = bm::task_descr::barrier_any;
+            }
+            try
+            {
+                Executor::run(pool, nested, wait);
+                return 1;
+            }
+            catch (const std::logic_error&)
+            {
+                // Both an explicit wait and a barrier would block this worker.
+            }
+        } // for wait
+        Executor::run(pool, child, false);
+        try
+        {
+            Executor::wait_for_batch_done(pool, child, 0, 0);
+            return 1;
+        }
+        catch (const std::logic_error&)
+        {
+            return 0;
+        }
+    });
+    pool.start(1);
+    if (!RunWithTimeout(pool, parent, true))
+    {
+        return false;
+    }
+    pool.set_stop_mode(Pool::stop_when_done);
+    pool.join();
+    return !parent.get_task(0)->err_code && child.get_task(0)->done.load() &&
+           !tasks[0].done.load() && !tasks[1].done.load();
+}
+
+/** Run the pool regressions for lock type @p label. Report each outcome
+    independently and return true only if all scenarios completed correctly.
+*/
+template<class Lock>
+bool Run(const char* label)
+{
+    using Pool = bm::thread_pool<bm::task_descr*, Lock>;
+    auto report = [&](const char* name, bool ok)
+    {
+        std::cout << "Pool (" << label << ") " << name
+                  << (ok ? " passed" : " FAILED") << std::endl;
+        return ok;
+    };
+    bool ok = report("graceful shutdown", CheckDrain<Lock>());
+    ok &= report("independent producers", CheckProducers<Lock>(false));
+    ok &= report("independent barriers", CheckProducers<Lock>(true));
+    ok &= report("barriers", CheckBarriers<Pool>());
+    ok &= report("nested submissions", CheckNested<Pool>());
+    return ok;
+}
+} // namespace pool_test
 
 
 
@@ -1699,6 +1997,7 @@ void show_help()
     std::cerr
         << "BitMagic C++ stress test for parallel algorithms " << endl
         << "--gather                - run only L8 gather parity fixtures" << endl
+        << "--pool                  - run thread-pool synchronization tests" << endl
         << "--bvchunks              - run only parallel bit-vector chunk tests" << endl
         << "--svchunks              - run only parallel sparse-vector chunk tests" << endl
         << "--svchunks-dir DIR      - include file checks in a writable directory (implies --svchunks)" << endl
@@ -1727,6 +2026,11 @@ int parse_args(int argc, char *argv[])
         if (arg == "--gather")
         {
             gather_only = true;
+            continue;
+        }
+        if (arg == "--pool")
+        {
+            pool_tests = true;
             continue;
         }
         if (arg == "--bvchunks")
@@ -1779,9 +2083,9 @@ int parse_args(int argc, char *argv[])
             continue;
         }
     } // for
-    if (gather_only && (sv_chunks || bv_chunks))
+    if (gather_only && (pool_tests || sv_chunks || bv_chunks))
     {
-        std::cerr << "Choose either --gather or the chunk tests\n";
+        std::cerr << "Choose either --gather or the pool and chunk tests\n";
         return 1;
     }
     if (chunk_directory.empty() && pattern_set)
@@ -1846,7 +2150,16 @@ int main(int argc, char *argv[])
         cout << endl;
 
 
-        const bool all_tests = !gather_only && !bv_chunks && !sv_chunks;
+        const bool all_tests = !gather_only && !pool_tests && !bv_chunks && !sv_chunks;
+        if (all_tests || pool_tests)
+        {
+            const bool mutex_ok = pool_test::Run<std::mutex>("mutex");
+            const bool spin_ok = pool_test::Run<bm::spin_lock<>>("spin");
+            if (!mutex_ok || !spin_ok)
+            {
+                return 1;
+            }
+        }
         if (all_tests || bv_chunks)
         {
             chunk_test::RunBitVector<pool_mutex_type>("mutex");
@@ -1857,7 +2170,7 @@ int main(int argc, char *argv[])
             chunk_test::Run<pool_mutex_type>("mutex");
             chunk_test::Run<pool_spin_type>("spin");
         }
-        if (bv_chunks || sv_chunks)
+        if (pool_tests || bv_chunks || sv_chunks)
         {
             return 0;
         }

@@ -69,12 +69,12 @@ struct task_descr
     };
 
     task_function_t  func;      ///< captured function callback
-    void*            argp;      ///< arg pointer
+    void*            argp = nullptr; ///< arg pointer
 
 
-    bm::id64_t              flags;     ///< task flags to designate barriers
-    int                     err_code;  ///< error code
-    std::atomic_bool        done;      ///< 0 - pending
+    bm::id64_t              flags = no_flag; ///< task flags to designate barriers
+    int                     err_code = 0;    ///< Safe to copy before execution.
+    std::atomic_bool        done{false};     ///< 0 - pending
 
     // ----------------------------------------------------
     // Construction
@@ -97,7 +97,11 @@ struct task_descr
 
     void init(task_function_t  f, void* argptr) noexcept
     {
-        func = f; argp = argptr; done = 0; flags = no_flag;
+        func = f;
+        argp = argptr;
+        err_code = 0;
+        done = false;
+        flags = no_flag;
     }
 
     int run()
