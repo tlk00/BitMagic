@@ -51296,6 +51296,56 @@ void TestCompressSparseVectorSerial()
 
                 sv_deserial.deserialize_range(csv3, buf, i, j);
                 eq = csv2.equal(csv3);
+                if (!eq)
+                {
+                    cerr << "RSC pass=" << pass << " sample=" << cnt
+                         << " [" << i << ".." << j << "] level="
+                         << sv_serializer.get_compression_level()
+                         << " XOR=" << sv_serializer.is_xor_ref()
+                         << " sizes=" << csv1.size() << ',' << csv2.size()
+                         << ',' << csv3.size() << " dense sizes="
+                         << csv1.get_sv().size() << ',' << csv2.get_sv().size()
+                         << ',' << csv3.get_sv().size() << endl;
+                    // NULL plane is logical. Value planes start with three
+                    // present entries, followed by one per two logical slots.
+                    const bvect empty;
+                    for (unsigned p = 0; p <= 32; ++p)
+                    {
+                        const auto* a = p == 32 ? csv2.get_null_bvector()
+                                                : csv2.get_slice(p);
+                        const auto* b = p == 32 ? csv3.get_null_bvector()
+                                                : csv3.get_slice(p);
+                        const auto& mask = a ? *a : empty;
+                        const auto& range = b ? *b : empty;
+                        unsigned pos;
+                        if (!mask.find_first_mismatch(range, pos))
+                        {
+                            continue;
+                        }
+                        const auto logical = p == 32 ? 1ull * pos :
+                            pos < 3 ? (pos == 2 ? 4ull : pos + 1ull) :
+                            from + 5ull + 2ull * (pos - 3);
+                        bool expected;
+                        if (p == 32)
+                        {
+                            expected = logical == 1 || logical == 2 ||
+                                logical == 4 || (logical >= from + 5ull &&
+                                logical < from + 5ull + 2ull * (to - from) &&
+                                (logical - from - 5ull) % 2 == 0);
+                        }
+                        else
+                        {
+                            const unsigned value = pos < 3 ? unsigned(logical)
+                                                           : from + pos - 3;
+                            expected = logical >= i && logical <= j &&
+                                ((value >> p) & 1u);
+                        }
+                        cerr << "plane=" << p << " pos=" << pos
+                             << " logical=" << logical << " expected=" << expected
+                             << " mask=" << mask.test(pos)
+                             << " range=" << range.test(pos) << endl;
+                    } // for p
+                }
                 assert(eq);
 
                 sv_deserial_ro.deserialize(csv3, buf, i, j);
