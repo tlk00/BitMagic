@@ -18583,6 +18583,7 @@ void TestCompressSparseVectorSerial()
     {
         rsc_sparse_vector_u32 csv1;
         rsc_sparse_vector_u32 csv2;
+        rsc_sparse_vector_u32 csv3;
 
         rsc_sparse_vector_u32::size_type from = bm::id_max32 * 2;
         rsc_sparse_vector_u32::size_type to = from + 75538;
@@ -18605,22 +18606,78 @@ void TestCompressSparseVectorSerial()
             rs_bi.flush();
         }
 
-        BM_DECLARE_TEMP_BLOCK(tb)
         sparse_vector_serial_layout<rsc_sparse_vector_u32> sv_lay;
-        bm::sparse_vector_serialize<rsc_sparse_vector_u32>(csv1, sv_lay, tb);
+        bm::sparse_vector_serializer<rsc_sparse_vector_u32> sv_serializer;
+        sv_serializer.serialize(csv1, sv_lay);
         CheckSparseVectorStringStream(csv1);
         const unsigned char* buf = sv_lay.buf();
 
+        bm::sparse_vector_deserializer<rsc_sparse_vector_u32> sv_deserial;
+        bm::sparse_vector_deserializer<rsc_sparse_vector_u32> sv_deserial_ro;
+        sv_deserial_ro.set_finalization(bm::finalization::READONLY);
+        size_t cnt = 0;
         auto j = to;
         for (auto i = from; i < j;
+             ++cnt,
              i = from + NextStressTestValue(i - from, (to - from) / 2 - 1, 8, 1),
              j = to - (i - from))
         {
             sparse_vector_u32::bvector_type bv_mask;
             bv_mask.set_range(i, j);
-            bm::sparse_vector_deserializer<rsc_sparse_vector_u32> sv_deserial;
             sv_deserial.deserialize(csv2, buf, bv_mask);
             csv2.sync();
+
+            sv_deserial.deserialize_range(csv3, buf, i, j);
+            bool eq = csv2.equal(csv3);
+            if (!eq)
+            {
+                cerr << "RSC sample=" << cnt << " [" << i << ".." << j
+                     << "] level=" << sv_serializer.get_compression_level()
+                     << " XOR=" << sv_serializer.is_xor_ref()
+                     << " sizes=" << csv1.size() << ',' << csv2.size()
+                     << ',' << csv3.size() << " dense sizes="
+                     << csv1.get_sv().size() << ',' << csv2.get_sv().size()
+                     << ',' << csv3.get_sv().size() << endl;
+                // Value planes use dense ranks. The NULL plane uses logical IDs.
+                const bvect empty;
+                for (unsigned p = 0; p <= 32; ++p)
+                {
+                    const auto* a = p == 32 ? csv2.get_null_bvector()
+                                            : csv2.get_slice(p);
+                    const auto* b = p == 32 ? csv3.get_null_bvector()
+                                            : csv3.get_slice(p);
+                    const auto& mask = a ? *a : empty;
+                    const auto& range = b ? *b : empty;
+                    bvect::size_type pos;
+                    if (!mask.find_first_mismatch(range, pos))
+                    {
+                        continue;
+                    }
+                    const auto logical = p == 32 ? pos :
+                        pos < 3 ? (pos == 2 ? 4 : pos + 1) :
+                        from + 5 + 2 * (pos - 3);
+                    bool expected;
+                    if (p == 32)
+                    {
+                        expected = logical < csv1.size() && !csv1.is_null(logical);
+                    }
+                    else
+                    {
+                        expected = logical >= i && logical <= j &&
+                            logical < csv1.size() && !csv1.is_null(logical) &&
+                            ((csv1.get(logical) >> p) & 1u);
+                    }
+                    cerr << "plane=" << p << " pos=" << pos
+                         << " logical=" << logical << " expected=" << expected
+                         << " mask=" << mask.test(pos)
+                         << " range=" << range.test(pos) << endl;
+                } // for p
+            }
+            assert(eq);
+
+            sv_deserial_ro.deserialize(csv3, buf, i, j);
+            assert(csv3.is_ro());
+            assert(csv2.equal(csv3));
 
             for (auto i0 = i; i0 < j; ++i0)
             {
