@@ -25,6 +25,7 @@ For more information please visit:  http://bitmagic.io
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <stdexcept>
 
 #include "bmbuffer.h"
@@ -232,14 +233,20 @@ protected:
 
 
 /**
-    Thread pool with custom (thread safe) queue 
+    Thread pool with a synchronized task queue.
 
-    Thread pool implements a busy-wait task stealing 
-    design pattern
+    @tparam QValue Task queue value type.
+    @tparam Lock Queue lock type, such as std::mutex or bm::spin_lock<>.
 
-    QValue - task queue value parameter
-    Lock   - locking protection type (like std::mutex or spinlock)    
-    
+    @par Worker exception contract
+    Workers catch only std::exception and its public subclasses. A caught
+    exception sets the task's err_code to -1 and marks it done. Other C++
+    exceptions escaping the worker cause std::terminate (fail fast).
+    A task that throws to unwind its own call stack for control flow must
+    catch that signal inside the callback and return its intended result.
+    Leave hardware faults such as access violations to the platform. On MSVC
+    prefer /EHsc and avoid translating faults into std::exception objects.
+
     @ingroup bmtasks
 */
 template<typename QValue, typename Lock>
@@ -358,6 +365,8 @@ public:
         pool. A synchronous nested submission throws std::logic_error.
         Keep submitted descriptors and their inputs alive until completion,
         including on asynchronous submission failure or immediate stop.
+        Barriers run on the submitting thread. Their exceptions propagate
+        directly to the caller, outside the worker exception contract.
         A barrier may append tasks. It must stop using its descriptor pointer
         before an append that can relocate the batch.
     */
@@ -377,6 +386,20 @@ public:
                              task_batch_base::size_type from_idx,
                              task_batch_base::size_type to_idx);
 private:
+    /** @internal Keep previously submitted task pointers valid if a
+        synchronous queue push throws. Dismiss after a successful push.
+        @ingroup bmtasks
+    */
+    struct submission_guard
+    {
+        thread_pool_type&    pool;  ///< Running pool borrowed from run().
+        bm::task_batch_base& batch; ///< Caller-owned batch.
+        size_type            count; ///< Length of the prefix to wait for, or zero.
+
+        /// Wait for the accepted prefix before the caller can release it.
+        ~submission_guard() noexcept;
+    };
+
     thread_pool_executor(const thread_pool_executor&) = delete;
     thread_pool_executor& operator=(const thread_pool_executor&) = delete;
 };
@@ -493,7 +516,9 @@ void thread_pool<QValue, Lock>::worker_func()
             {
                 task_descr->err_code = task_descr->func(task_descr->argp);
             }
-            catch (...)
+            // A catch-all can swallow an access violation under MSVC /EHa.
+            // Only standard C++ exceptions are recoverable task errors.
+            catch (const std::exception&)
             {
                 task_descr->err_code = -1;
             }
@@ -536,6 +561,15 @@ void thread_pool<QValue, Lock>::worker_func()
 // thread_pool_executor<> implementations
 // ========================================================================
 
+
+template<typename TPool>
+thread_pool_executor<TPool>::submission_guard::~submission_guard() noexcept
+{
+    if (count)
+    {
+        thread_pool_executor::wait_for_batch_done(pool, batch, 0, count - 1);
+    }
+}
 
 template<typename TPool>
 void thread_pool_executor<TPool>::run(
@@ -591,20 +625,11 @@ void thread_pool_executor<TPool>::run(
             continue;
         }
 
-        try
-        {
-            qu.push(tdescr);
-        }
-        catch (...)
-        {
-            // A concurrent drain can reject a suffix. Let a synchronous
-            // caller release its batch safely when handling the exception.
-            if (wait_for_batch && i)
-            {
-                wait_for_batch_done(tpool, task_batch, 0, i - 1);
-            }
-            throw;
-        }
+        // A concurrent drain can reject a suffix. Preserve the lifetime
+        // of the accepted prefix without intercepting the exception.
+        submission_guard guard{tpool, task_batch, wait_for_batch ? i : 0u};
+        qu.push(tdescr);
+        guard.count = 0;
 
         auto is_stop = tpool.is_stopped();
         if (is_stop == thread_pool_type::stop_now)

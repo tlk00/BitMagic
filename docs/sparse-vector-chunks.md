@@ -105,7 +105,7 @@ bool write_parallel(const bm::sv_serialization_plan<SV>& plan,
         {
             bm::thread_pool_executor<Pool>::run(pool, batch, true);
         }
-        catch (...)
+        catch (const std::exception&)
         {
             // A submission failure can leave earlier tasks in the pool.
             pool.set_stop_mode(Pool::stop_when_done);
@@ -134,7 +134,12 @@ in [ptest.cpp](../tests/test_threads/ptest.cpp) for a dedicated-pool example.
 For separate files or external storage, pass a thread-safe callback to
 `builder.build_plan(batch, 8, save)`. Each worker calls `save(chunk, bytes)`
 with a temporary buffer. Consume the bytes before returning and return
-`true` on success. The batch retains only descriptors and lengths for the
+`true` on success. Return `false` for an expected write failure. Workers
+report exceptions derived from `std::exception` as task failures. Other C++
+exceptions escaping the worker terminate the process. Catch any exceptions
+used for local control flow inside `save`.
+
+The batch retains only descriptors and lengths for the
 results. Check `batch.success()` before using `batch.chunk(i)` and
 `batch.length(i)`. The file example in `chunk_test::CheckFiles()` names
 each part by its ordinal and enumerates the same plan again to merge the files.

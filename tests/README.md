@@ -31,6 +31,12 @@ Finish submitting before requesting `stop_when_done`. The pool drains
 accepted tasks and rejects new pushes. Keep task storage and inputs alive
 until the tasks finish, including any accepted part of a failed submission.
 
+`--pool` checks that workers report a thrown `std::exception` as task error
+`-1` and can continue with the next job. Tasks must catch any exceptions
+they use for local control flow. The CTest cases `thread_pool_fail_fast_mutex`
+and `thread_pool_fail_fast_spin` run in separate processes. Each verifies that
+an uncaught control-flow signal reaches `std::terminate`.
+
 ## Parallel bit-vector and sparse-vector serialization
 
 Build `bmptest` with CMake or run `make -C tests/test_threads` for `ptest`.

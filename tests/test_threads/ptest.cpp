@@ -49,7 +49,9 @@ For more information please visit:  http://bitmagic.io
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -403,6 +405,71 @@ bool CheckNested()
            !tasks[0].done.load() && !tasks[1].done.load();
 }
 
+/** @internal Private control-flow signal used by the worker tests.
+    @ingroup bmtasks
+*/
+struct StopSearch {};
+
+/** Return true if a standard exception fails just its task and the same
+    worker can run a callback that handles its own control-flow signal.
+*/
+template<class Pool>
+bool CheckExceptions()
+{
+    Batch batch;
+    auto& tasks = batch.get_task_vector();
+    tasks.emplace_back([](void*) -> int
+    {
+        throw std::runtime_error("Injected task error");
+    });
+    tasks.emplace_back([](void*)
+    {
+        try
+        {
+            throw StopSearch{};
+        }
+        catch (const StopSearch&)
+        {
+            return 0;
+        }
+    });
+    Pool pool;
+    pool.start(1);
+    bm::thread_pool_executor<Pool>::run(pool, batch, true);
+    return tasks[0].done.load() && tasks[0].err_code == -1 &&
+           tasks[1].done.load() && tasks[1].err_code == 0;
+}
+
+/** Run in a dedicated test process. Only termination from the worker's
+    uncaught StopSearch succeeds. Return failure if the pool absorbs it.
+*/
+template<class Pool>
+int CheckFailFast()
+{
+    Batch batch;
+    batch.get_task_vector().emplace_back([](void*) -> int
+    {
+        std::set_terminate([]()
+        {
+            // Reject unrelated termination, including a different exception.
+            std::set_terminate([]() { std::_Exit(EXIT_FAILURE); });
+            try
+            {
+                throw;
+            }
+            catch (const StopSearch&)
+            {
+                std::_Exit(EXIT_SUCCESS);
+            }
+        });
+        throw StopSearch{};
+    });
+    Pool pool;
+    pool.start(1);
+    bm::thread_pool_executor<Pool>::run(pool, batch, true);
+    return EXIT_FAILURE;
+}
+
 /** Run the pool regressions for lock type @p label. Report each outcome
     independently and return true only if all scenarios completed correctly.
 */
@@ -421,6 +488,7 @@ bool Run(const char* label)
     ok &= report("independent barriers", CheckProducers<Lock>(true));
     ok &= report("barriers", CheckBarriers<Pool>());
     ok &= report("nested submissions", CheckNested<Pool>());
+    ok &= report("task exceptions", CheckExceptions<Pool>());
     return ok;
 }
 } // namespace pool_test
@@ -1170,7 +1238,7 @@ void Execute(Pool& pool, bm::task_batch_base& batch)
     {
         bm::thread_pool_executor<Pool>::run(pool, batch, true);
     }
-    catch (...)
+    catch (const std::exception&)
     {
         pool.set_stop_mode(Pool::stop_when_done);
         pool.join();
@@ -1998,6 +2066,7 @@ void show_help()
         << "BitMagic C++ stress test for parallel algorithms " << endl
         << "--gather                - run only L8 gather parity fixtures" << endl
         << "--pool                  - run thread-pool synchronization tests" << endl
+        << "--pool-fail-fast LOCK   - isolated worker termination test (mutex or spin)" << endl
         << "--bvchunks              - run only parallel bit-vector chunk tests" << endl
         << "--svchunks              - run only parallel sparse-vector chunk tests" << endl
         << "--svchunks-dir DIR      - include file checks in a writable directory (implies --svchunks)" << endl
@@ -2108,6 +2177,19 @@ int parse_args(int argc, char *argv[])
 
 int main(int argc, char *argv[])
 {
+    if (argc == 3 && std::string(argv[1]) == "--pool-fail-fast")
+    {
+        const std::string lock = argv[2];
+        if (lock == "mutex")
+        {
+            return pool_test::CheckFailFast<pool_mutex_type>();
+        }
+        if (lock == "spin")
+        {
+            return pool_test::CheckFailFast<pool_spin_type>();
+        }
+        return EXIT_FAILURE;
+    }
     cout << bm::_copyright<true>::_p << endl;
 
     typedef std::function<int(void)> job_func_type;
