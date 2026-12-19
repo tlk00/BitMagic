@@ -4,6 +4,7 @@
 #include <cassert>
 #include "bm.h"
 #include "bmserial.h"
+#include "bmserial_profile.h"
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -794,6 +795,68 @@ inline void CheckStatisticsAggregation()
         assert(total.gap_levels[i] == 0);
         assert(total.gaps_by_level[i] == 0);
     } // for i
+}
+
+/** Exercise pending rewinds, patches on both sides of a flush, and reuse
+    after a failed measurement without allocating an output BLOB.
+*/
+inline
+void CheckNullEncoder()
+{
+    bm::null_encoder out;
+    assert(out.is_good() && !out.size());
+    unsigned char scratch[16] = {};
+    const unsigned char bytes[] = { 7, 9 };
+    assert(out.write(bytes, sizeof(bytes)));
+    out.bind_buffer(scratch, sizeof(scratch));
+    bm::encoder& enc = out.get_encoder();
+    enc.put_32(0);
+    assert(out.size() == 6);
+    enc.set_pos(scratch + 2);
+    assert(out.size() == 4);
+    assert(out.patch(2, bytes, 2));
+    assert(!std::memcmp(scratch, bytes, 2));
+    assert(out.flush() && out.size() == 4);
+    enc.put_8(0);
+    assert(out.patch(0, bytes, 2) && out.size() == 5);
+    enc.put_16(0);
+    assert(out.finish() && out.finish() && out.size() == 7);
+    out.unbind_buffer();
+    assert(!out.patch(6, bytes, 2));
+    assert(!out.is_good() && !out.finish());
+    out.init();
+    assert(out.is_good() && !out.size());
+    assert(out.write(nullptr, size_t(-1)));
+    assert(!out.write(bytes, 1) && !out.finish());
+}
+
+/** Compare the count for @p source with its ordinary @p ram serialization.
+    @param writer Reusable serializer with XOR references and bookmarks enabled.
+    Verify an exact reference, an XOR residual and a resolved forward jump
+    in the same BLOB.
+*/
+template<class BVect>
+void CheckNullEncoderXor(const BVect& source, bm::serializer<BVect>& writer,
+                         const typename bm::serializer<BVect>::buffer& ram)
+{
+    bm::null_encoder out;
+    assert(writer.serialize_and_finish(source, out));
+    assert(out.size() == ram.size());
+    bm::serialization_opcode_collector<BVect> collector;
+    bm::serialization_opcode_profile profile;
+    collector.add_blob(ram.data(), ram.size(), profile);
+    assert(profile.reconciles());
+    assert(profile.opcode[bm::set_block_ref_eq].count);
+    assert(profile.opcode[bm::set_block_xor_ref8_um].count);
+    bm::deserialization_index<BVect> index;
+    bm::deserializer<BVect, bm::decoder> reader;
+    reader.set_deserialization_index_construct(&index);
+    BVect dry;
+    assert(reader.deserialize(dry, ram.data()) == out.size());
+    typename BVect::block_idx_type from, to;
+    size_t pos;
+    assert(index.find_bookmark_target(bm::id_max >> bm::set_block_shift, from, to, pos));
+    assert(from < to && pos < out.size());
 }
 
 /** Check caller-owned and managed buffers for empty vectors. Exercise the

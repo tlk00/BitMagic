@@ -927,7 +927,8 @@ public:
         and unbind_buffer() must retain no references to borrowed bytes, even
         on failure. Storage exceptions propagate outside the RAM coding helpers.
 
-        OUT protocol (see streams_encoder in bmfio.h):
+        Use bm::null_encoder to measure the exact size without storing the BLOB.
+        OUT protocol (see bm::streams_encoder in bmfio.h):
         - bind_buffer(ptr, capacity), unbind_buffer(): non-throwing borrow/release.
         - get_encoder(): stable bm::encoder& throughout this call, including
           after flush/reserve; all ordinary coding takes place in this RAM area.

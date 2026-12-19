@@ -18766,6 +18766,9 @@ void CheckSparseVectorFileSerialization(const SV& source)
                  << " bookmarks=" << bookmarks << ": " << e.what() << endl;
             throw;
         }
+        bm::null_encoder counter;
+        assert(serializer.serialize(source, counter) && counter.finish());
+        assert(counter.size() == ram.size());
         // Run identical checks through file-backed and in-memory streambufs.
         // Reuse the serializer when switching channels as well as objects.
         for (unsigned memory_stream = 0; memory_stream < 2; ++memory_stream)
@@ -19756,6 +19759,9 @@ static void BVectorLargeSuperblockStreamGrowthTest()
         writer.serialize(input, bytes);
         assert(bytes.size() > initial_capacity);
         assert(bool(writer.get_compression_stat()[bm::set_sblock_bienc_large]) == large_record);
+        bm::null_encoder counter;
+        assert(writer.serialize_and_finish(input, counter));
+        assert(counter.size() == bytes.size());
         cout << "  level=" << level << " large-record=" << large_record
              << " bytes=" << bytes.size() << endl;
         // A fresh writer guarantees that reserve() really has to grow the
@@ -19770,6 +19776,7 @@ static void BVectorLargeSuperblockStreamGrowthTest()
 
 void BVectorStreamSerializationTest()
 {
+    serialization_allocator_test::CheckNullEncoder();
     serialization_allocator_test::CheckEmptyVectorSerialization();
     BVectorLargeSuperblockStreamGrowthTest();
     cout << "BVectorStreamSerializationTest()" << endl;
@@ -19820,6 +19827,7 @@ void BVectorStreamSerializationTest()
         assert(file.good());
         file.write("prefix", 6); // channel origin need not be file offset zero
         bm::streams_encoder out(file);
+        bm::null_encoder counter;
         std::vector<unsigned char> expected;
         std::vector<size_t> offsets;
         for (const bvect& bv : cases)
@@ -19832,7 +19840,10 @@ void BVectorStreamSerializationTest()
             expected.insert(expected.end(), ram.data(), ram.data() + count);
             assert(ser.serialize(bv, out));
             assert(out.size() == expected.size());
+            assert(ser.serialize(bv, counter));
+            assert(counter.size() == expected.size());
         }
+        assert(counter.finish());
         assert(out.finish()); assert(out.finish());
         // Submitting more after finish is explicitly supported.
         serializer_type::buffer tail;
@@ -19840,6 +19851,8 @@ void BVectorStreamSerializationTest()
         tail.resize(st.max_serialize_mem);
         size_t n = ser.serialize(cases[2], tail.data(), tail.size());
         assert(ser.serialize_and_finish(cases[2], out));
+        assert(ser.serialize_and_finish(cases[2], counter));
+        assert(counter.size() == out.size());
         expected.insert(expected.end(), tail.data(), tail.data() + n);
         file.seekg(0, std::ios::end);
         assert(size_t(file.tellg()) == expected.size() + 6);
@@ -19875,11 +19888,14 @@ void BVectorStreamSerializationTest()
     // Reference compression uses the same RAM helpers and patch boundaries.
     {
         bvect ref = cases[5], target = ref;
+        // Leave a non-reference block large enough for a real bookmark jump.
+        ref.clear_range(bm::gap_max_bits, 2 * bm::gap_max_bits - 1);
         target.flip(100); target.set(65536 * 521 + 3);
         serializer_type::bv_ref_vector_type refs;
         refs.add(&target, 0); refs.add(&ref, 1);
         serializer_type::xor_sim_model_type model;
         serializer_type xs;
+        xs.set_compression_level(6);
         xs.set_ref_vectors(&refs);
         bm::xor_sim_params params;
         xs.compute_sim_model(model, refs, params);
@@ -19888,6 +19904,7 @@ void BVectorStreamSerializationTest()
         xs.set_bookmarks(true, 4);
         serializer_type::buffer ram;
         xs.serialize(target, ram);
+        serialization_allocator_test::CheckNullEncoderXor(target, xs, ram);
         std::fstream file(path, std::ios::binary | std::ios::in |
                                std::ios::out | std::ios::trunc);
         bm::streams_encoder out(file);

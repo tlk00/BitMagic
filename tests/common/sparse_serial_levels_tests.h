@@ -725,6 +725,9 @@ void CheckNullReferences(const SV& source,
     std::stringstream stream;
     bm::streams_encoder out(stream);
     assert(rank_writer.serialize(ranks, out, &donor) && out.finish());
+    bm::null_encoder counter;
+    assert(rank_writer.serialize(ranks, counter, &donor) && counter.finish());
+    assert(counter.size() == out.size());
     bm::streams_sparse_vector_deserializer<RSC> rank_reader;
     bm::sparse_vector_deserialization_index<BV> index;
     assert(rank_reader.construct_deserialization_index(index, stream));

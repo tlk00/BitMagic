@@ -19,7 +19,7 @@ For more information please visit:  http://bitmagic.io
 */
 
 /*! \file encoding.h
-    \brief Encoding utilities for serialization (internal)
+    \brief Serialization primitives and the bm::null_encoder size measurement channel.
 */
 
 
@@ -115,6 +115,100 @@ public:
 private:
     unsigned char* data_;
     encoder enc_;
+};
+
+/** Measure the exact serialized size without retaining the output.
+    @ingroup bvserial
+
+    Pass this channel to a bit-vector or sparse-vector serializer just like
+    bm::streams_encoder. The serializer still owns a real working buffer for
+    trial encodings, rollback and inspection. Only flushed bytes are discarded.
+    Consecutive objects share one logical byte position until init() is called.
+
+    @code
+    bm::null_encoder out;
+    if (writer.serialize(source, out) && out.finish())
+    {
+        size_t bytes = out.size();
+    }
+    @endcode
+*/
+class null_encoder
+{
+public:
+    /// Start an empty measurement with no borrowed buffer.
+    null_encoder() BMNOEXCEPT : enc_(0, 0) { init(); }
+
+    /// Reset the count and any error between serialization calls.
+    void init() BMNOEXCEPT;
+
+    /// @return True until a size overflow or invalid patch is detected.
+    bool is_good() const BMNOEXCEPT { return good_; }
+
+    /** @return Logical byte position including the current RAM cursor.
+        @pre The combined byte count must fit in size_t.
+    */
+    size_t size() const;
+
+    /// @return Stable RAM encoder reference, writable while a buffer is bound.
+    bm::encoder& get_encoder() BMNOEXCEPT { return enc_; }
+
+    /** Borrow serializer-owned workspace until unbind_buffer().
+        @param data Writable storage. No other buffer may be bound.
+        @param capacity Available bytes in the storage.
+    */
+    void bind_buffer(unsigned char* data, size_t capacity) BMNOEXCEPT;
+
+    /// Release workspace, abandoning any unflushed bytes on error.
+    void unbind_buffer() BMNOEXCEPT;
+
+    /** Submit the final cursor position and rewind the working buffer.
+        @return False on overflow or a previous error.
+    */
+    bool flush() BMNOEXCEPT;
+
+    /** Account for direct output while no buffer is bound.
+        @param data Ignored source bytes, never read or retained.
+        @param count Bytes to append.
+        @return False on overflow or a previous error.
+    */
+    bool write(const unsigned char* data, size_t count);
+
+    /** Replace bytes without changing the logical position.
+        @param offset First byte to replace, relative to the measurement start.
+        @param data Replacement bytes borrowed for this call.
+        @param count Number of bytes to replace.
+        @return False for an invalid range or a previous error.
+    */
+    bool patch(size_t offset, const unsigned char* data, size_t count);
+
+    /** Flush before growing the borrowed workspace. Allocation errors propagate.
+        @param buffer Owner of the currently bound buffer.
+        @param capacity Minimum required capacity in bytes.
+        @return True if the requested workspace is available.
+    */
+    template<class Buffer>
+    bool reserve(Buffer& buffer, size_t capacity);
+
+    /// @return Success after flushing. Repeated calls preserve the count.
+    bool finish() BMNOEXCEPT { return flush(); }
+
+    /// The current workspace binding cannot be copied from @p other.
+    null_encoder(const null_encoder& other) = delete;
+    /// Assignment from @p other would alias the borrowed workspace.
+    null_encoder& operator=(const null_encoder& other) = delete;
+
+private:
+    /** Add @p count bytes to the committed position.
+        @return False on overflow or a previous error.
+    */
+    bool advance(size_t count) BMNOEXCEPT;
+
+    bm::encoder enc_;       ///< Stable cursor over serializer-owned workspace.
+    unsigned char* data_;   ///< Current buffer, or null between writes.
+    size_t capacity_;       ///< Capacity of the current buffer.
+    size_t written_;        ///< Bytes already discarded.
+    bool good_;             ///< Sticky success state.
 };
 
 // Checked RAM decoders may report an exhausted input window by exception.
@@ -561,6 +655,111 @@ void serialization_require(bool valid)
     }
 }
 
+
+inline
+void null_encoder::init() BMNOEXCEPT
+{
+    unbind_buffer();
+    written_ = 0;
+    good_ = true;
+}
+
+inline
+size_t null_encoder::size() const
+{
+    const size_t pending = data_ ? enc_.size() : 0;
+    bm::serialization_require(pending <= size_t(-1) - written_);
+    return written_ + pending;
+}
+
+inline
+void null_encoder::bind_buffer(unsigned char* data, size_t capacity) BMNOEXCEPT
+{
+    BM_ASSERT(!data_ && data);
+    data_ = data;
+    capacity_ = capacity;
+    enc_ = bm::encoder(data, capacity);
+}
+
+inline
+void null_encoder::unbind_buffer() BMNOEXCEPT
+{
+    data_ = 0;
+    capacity_ = 0;
+    enc_ = bm::encoder(0, 0);
+}
+
+inline
+bool null_encoder::advance(size_t count) BMNOEXCEPT
+{
+    if (!good_ || count > size_t(-1) - written_)
+    {
+        good_ = false;
+        return false;
+    }
+    written_ += count;
+    return true;
+}
+
+inline
+bool null_encoder::flush() BMNOEXCEPT
+{
+    if (data_ && advance(enc_.size()))
+    {
+        enc_.reset();
+    }
+    return good_;
+}
+
+inline
+bool null_encoder::write(const unsigned char*, size_t count)
+{
+    bm::serialization_require(!data_);
+    return advance(count);
+}
+
+inline
+bool null_encoder::patch(size_t offset, const unsigned char* data, size_t count)
+{
+    if (!good_)
+    {
+        return false;
+    }
+    const size_t total = size();
+    if (offset > total || count > total - offset)
+    {
+        good_ = false;
+        return false;
+    }
+    if (offset < written_)
+    {
+        // Match the stream boundary even for a patch spanning both regions.
+        return flush();
+    }
+    if (count)
+    {
+        ::memcpy(data_ + (offset - written_), data, count);
+    }
+    return true;
+}
+
+template<class Buffer>
+bool null_encoder::reserve(Buffer& buffer, size_t capacity)
+{
+    BM_ASSERT(data_ == buffer.data());
+    if (capacity <= capacity_)
+    {
+        return is_good();
+    }
+    if (!flush())
+    {
+        return false;
+    }
+    unbind_buffer();
+    buffer.resize(capacity, false);
+    bind_buffer(buffer.data(), buffer.size());
+    return true;
+}
 
 /*!
     \brief Compute gamma size( in bytes)
