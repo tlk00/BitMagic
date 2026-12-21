@@ -35,6 +35,7 @@ For more information please visit:  http://bitmagic.io
 #include <string.h>
 
 #include <iostream>
+#include <string>
 #include <iomanip>
 #include <utility>
 #include <memory>
@@ -9958,6 +9959,8 @@ static void CheckGeneratedSerializationLevels(const bvect& source)
     }
 }
 
+// A nonzero replay_divisor fixes the range and bookmark choices for the
+// focused replay. Ordinary stress calls keep their original random sequence.
 static
 bvect::size_type SerializationOperation(bvect*     bv_target,
                                 /*const*/ bvect&   bv1,
@@ -9965,7 +9968,9 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
                                 set_operation      op,
                                 bool               check_reverse=false,
                                 unsigned level1=bm::set_compression_max+1,
-                                unsigned level2=bm::set_compression_max+1)
+                                unsigned level2=bm::set_compression_max+1,
+                                unsigned replay_interval = 0,
+                                unsigned replay_divisor = 0)
 {
     if (level1 > bm::set_compression_max)
     {
@@ -10038,12 +10043,12 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
 
    bm::serializer<bvect64> bv_ser;
 
-    const bool bookmarks = (rand() & 1) != 0;
+    const bool bookmarks = replay_divisor ? replay_interval != 0 : (rand() & 1) != 0;
     unsigned bm_range = 0;
     unsigned range_divisor = 0;
     if (bookmarks)
     {
-        bm_range = unsigned(rand()) % 256;
+        bm_range = replay_divisor ? replay_interval : unsigned(rand()) % 256;
         bv_ser.set_bookmarks(true, bm_range);
         if (!is_silent)
             cout << "Bookmark ON at every:" << bm_range << endl;
@@ -10074,7 +10079,7 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
         bool found = bv1.find_range(first, last);
         if (found)
         {
-            range_divisor = unsigned(rand()) % 4;
+            range_divisor = replay_divisor ? replay_divisor : unsigned(rand()) % 4;
             if (!range_divisor)
             {
                 range_divisor = 4;
@@ -10466,6 +10471,52 @@ void SerializationOperation2Test(bvect*        bv_target,
 
 
 
+
+/** Replay the first wide OR from WIN1 -bvl1a trial zero at levels 0,0.
+    @param interval Bookmark spacing in blocks, or zero for no bookmarks.
+    @param divisor Suffix range divisor (1 through 4).
+    Rebuild both operands on every call. Keep the original operation checks,
+    including file I/O, range then assignment on one reader and reverse OR.
+*/
+static
+void ReplayBvl1a(unsigned interval, unsigned divisor)
+{
+    bvect source, singleton, wide, target;
+    ref_vect ids;
+    generate_vect_simpl0(ids);
+    load_BV_set_ref(cout, wide, ids, false);
+
+    // FillSetsRegular used step three, starting at zero. Each successive
+    // 32-bit word advances the global phase by two and each block by one.
+    constexpr auto limit = bm::id_max32 + bm::id_max32 / 2 - 10;
+    constexpr auto blocks = (limit + bm::bits_in_block - 1) / bm::bits_in_block;
+    static_assert(blocks == 98304, "WIN1 fixture extent");
+    constexpr bm::word_t masks[] = { 0x49249249u, 0x24924924u, 0x92492492u };
+    source.init();
+    for (unsigned nb = 0; nb < blocks; ++nb)
+    {
+        auto* block = source.get_blocks_manager().make_bit_block(nb);
+        for (unsigned j = 0; j < bm::set_block_size; ++j)
+        {
+            block[j] = masks[(nb + 2 * j) % 3];
+        } // for j
+    } // for nb
+    source.clear_range(limit, blocks * bm::bits_in_block - 1);
+    assert(source.count() == 2147483644ull);
+    singleton.set(1872625735);
+    source.bit_or(singleton);
+    assert(source.count() == 2147483645ull && source.test(1872625735));
+    assert(!source.test(904476742) && wide.count() == 14);
+
+    SerializationOperation(&target, source, wide, bm::set_OR, true,
+                           0, 0, interval, divisor);
+    // Independently check the final OR by setting the 14 individual IDs.
+    for (auto id : ids)
+    {
+        source.set(id);
+    } // for id
+    assert(target == source);
+}
 
 static
 void AndOperationsTest()
@@ -27506,6 +27557,7 @@ void show_help()
         << "-bvops (-bvo, -bvl)  - all bit-vector logical operations" << endl
         << "-bvl0 (-bvops0)       - logical-operation correctness tests" << endl
         << "-bvl1 (-bvops1)       - OR stress test" << endl
+        << "--repeat-bvl1a N      - repeat only the full WIN1 wide OR case N times" << endl
         << "-bvl2 (-bvops2)       - AND stress test" << endl
         << "-bvl3 (-bvops3)       - SUB stress test" << endl
         << "-bvl4 (-bvops4)       - XOR stress test" << endl
@@ -27536,6 +27588,7 @@ void show_help()
 
 bool         is_neon = false;
 bool         is_all = true;
+unsigned     repeat_bvl1a = 0; ///< Number of focused WIN1 replays, zero in regular runs.
 bool         is_low_level = false;
 bool         is_support = false;
 bool         is_bvbasic = false;
@@ -27604,6 +27657,18 @@ int parse_args(int argc, char *argv[])
         if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-' && arg[2] != '-')
         {
             arg.erase(0, 1);
+        }
+        if (arg == "-repeat-bvl1a")
+        {
+            const std::string count = i + 1 < argc ? argv[++i] : "";
+            if (count.empty() || count.find_first_not_of("0123456789") != std::string::npos ||
+                !(std::istringstream(count) >> repeat_bvl1a) || !repeat_bvl1a)
+            {
+                cerr << "--repeat-bvl1a requires a positive unsigned count" << endl;
+                return 1;
+            }
+            is_all = false;
+            continue;
         }
         if (arg == "-fast")
         {
@@ -27932,6 +27997,11 @@ int parse_args(int argc, char *argv[])
         }
 
     } // for i
+    if (repeat_bvl1a && argc != (is_silent ? 4 : 3))
+    {
+        cerr << "--repeat-bvl1a can only be combined with -silent" << endl;
+        return 1;
+    }
     if (is_fast && is_pedantic)
     {
         cerr << "-fast and -pedantic cannot be combined." << endl;
@@ -28042,6 +28112,25 @@ int main(int argc, char *argv[])
     auto ret = parse_args(argc, argv);
     if (ret != 0)
         return ret;
+    }
+    if (repeat_bvl1a)
+    {
+        // WIN1 did not log these choices. The 253 effective settings (off
+        // and 4..255) and four divisors cycle independently, covering all
+        // 1012 combinations before repeating.
+        for (unsigned i = 0; i < repeat_bvl1a; ++i)
+        {
+            const unsigned slot = i % 253;
+            const unsigned interval = slot ? slot + 3 : 0;
+            const unsigned divisor = 1 + i % 4;
+            cout << "WIN1 -bvl1a replay " << i + 1 << '/' << repeat_bvl1a
+                 << " bookmark_interval=" << interval
+                 << " range_divisor=" << divisor << endl;
+            ReplayBvl1a(interval, divisor);
+            CheckAllocLeaks(false);
+            cout << "WIN1 -bvl1a PASS " << i + 1 << '/' << repeat_bvl1a << endl;
+        } // for i
+        return 0;
     }
     if (is_fast)
     {

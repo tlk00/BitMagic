@@ -5,6 +5,45 @@ Implementation languages are Bash and Python (standard library only). Supported
 initial targets are x86-64 Linux/WSL and Apple Silicon macOS, matching the current
 `build_all.sh` scripts. Intel macOS and ARM Linux are not supported yet.
 
+## Replay the WIN1 stress64 assignment failure
+
+From the repository root on WIN1, use a clean checkout containing the replay
+option. The usual TAgent checkout lock applies. Use a separate clone if the
+regular agent is already running.
+
+```sh
+bash tests/tagent/run_tagent.sh --repeat-bvl1a 20 --no-sound --log-dir /mnt/d/TAgent-replays
+```
+
+This one-shot diagnostic builds only `stress64_release_sse42` on Linux x86-64
+(`stress64_release_neon` on Apple Silicon). It runs the local HEAD with the
+usual allocator detection and memory monitoring. It skips fetch, reference
+preparation and normal scheduling, and leaves the suite success marker and
+timing history unchanged. Use a positive count and omit `--fast`, `--pedantic`
+and `--restart-on-update`.
+
+With a rebuilt binary, the standalone equivalent is
+`./stress64_release_sse42 --repeat-bvl1a 20 -silent` from its directory.
+Run it in a writable working directory with several GiB free.
+
+Each iteration reconstructs the first wide OR of `-bvl1a` trial zero on
+commit `7ace7880`. The first operand has 98,304 blocks and 2,147,483,645 set
+bits, including the singleton at 1,872,625,735. The second is the original
+14-bit wide vector. Both levels are zero. The replay calls the original
+operation with all its checks, including stream and RAM, range followed by
+assignment, ordinary decode, chunked operation, aggregation and reverse OR.
+It skips earlier randomized workloads, so allocation history may differ.
+The original log omitted the bookmark and range choices. The replay logs
+each pair, cycling through bookmarks off then intervals 4 through 255 and
+independently through range divisors 1 through 4. The first 1,012 attempts
+cover every pair. A failure stops the batch.
+
+TAgent prints a new `bvl1a-<commit>-<suffix>` directory under the log root.
+Follow `bvl1a.log` there for progress. Keep the log, manifest and any
+`assignment-failure*/` directory. A first-assignment mismatch saves
+`input.bv`, `source.bv` and `destination.bv` in that directory, about
+2.25 GiB in total. Standalone runs save dumps under the current directory.
+
 ## Agreed requirements
 
 - Start from an operator-cloned BitMagic repository. Watch its `origin/master`

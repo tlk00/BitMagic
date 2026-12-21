@@ -1023,6 +1023,54 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn('Parallel Test Station', announcements[0])
         self.assertIn('S S E two', announcements[2])
 
+    def test_bvl1a_replay_options(self):
+        """A positive count selects the standalone workload and excludes reduced coverage."""
+        with patch.object(sys, 'argv', ['tagent', '--repeat-bvl1a', '12']):
+            self.assertEqual(ta.arguments().repeat_bvl1a, 12)
+        for options in ([], ['0'], ['-1'], ['4294967296'], ['2', '--fast'],
+                        ['2', '--pedantic'], ['2', '--suppress', 'stress64']):
+            with self.subTest(options=options), patch.object(sys, 'stderr', io.StringIO()), \
+                 patch.object(sys, 'argv', ['tagent', '--repeat-bvl1a', *options]):
+                with self.assertRaises(SystemExit):
+                    ta.arguments()
+
+    def test_bvl1a_replay(self):
+        """Build just SSE4.2, isolate captures and leave the normal cycle untouched."""
+        agent = self.agent
+        agent.arm = False
+        agent.flags = {'sse4_2'}
+        agent.args.repeat_bvl1a = 3
+        directory = self.root / 'tests' / 'stress64'
+        directory.mkdir(parents=True)
+        state = agent.home / 'success.json'
+        state.write_text('original')
+        # A synthetic executable exercises actual subprocess handling and cwd.
+        (directory / 'Makefile').write_text(
+            'all:\n'
+            '\ttest "$(BMOPTFLAGS)" = "-DBMSSE42OPT"\n'
+            '\tcp replay.sh "$(DESTINATION)"\n'
+            '\tchmod +x "$(DESTINATION)"\n')
+        script = directory / 'replay.sh'
+        script.write_text('#!/bin/sh\necho "$@"\n')
+        with patch.object(agent, 'validate'), patch.object(agent, 'git', return_value='abc123'), \
+             patch.object(agent, 'fetch', side_effect=AssertionError), \
+             patch.object(agent, 'discover_inv_reference', side_effect=AssertionError), \
+             patch.object(agent, 'test_environment', wraps=agent.test_environment) as allocator:
+            self.assertEqual(agent.run(), 0)
+            allocator.assert_called_once()
+            first = agent.active_run
+            self.assertEqual((first / 'bvl1a.log').read_text().strip(), '--repeat-bvl1a 3 -silent')
+            self.assertTrue((first / 'stress64_release_sse42').is_file())
+            script.write_text('#!/bin/sh\nmkdir assignment-failure\nexit 134\n')
+            with self.assertRaisesRegex(ta.CommandFailure, 'exit 134'):
+                agent.run()
+            self.assertNotEqual(first, agent.active_run)
+            self.assertTrue((agent.active_run / 'assignment-failure').is_dir())
+            self.assertIn('FAILED', (agent.active_run / 'travel-journal.txt').read_text())
+        self.assertEqual(state.read_text(), 'original')
+        self.assertFalse((agent.home / 'active-cycle.json').exists())
+        self.assertFalse((agent.home / 'stress64-order.tsv').exists())
+
     def test_stress_allocator_enabled_in_all_modes(self):
         """Every scheduled release/debug stress runner receives allocator setup."""
         self.fixture()

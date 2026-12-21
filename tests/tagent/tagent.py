@@ -323,6 +323,8 @@ def arguments():
                         help='use buffered inv_list reads instead of Unix mapping windows')
     parser.set_defaults(inv_read_mmap=os.name == 'posix' and os.environ.get('INV_READ_MMAP', 'yes') != 'no')
     parser.add_argument('--suppress', action='append', default=[], metavar='STAGES', help='skip test stages: perf, inv_list, stress, stress64, xsample05; comma-separated or repeat option')
+    parser.add_argument('--repeat-bvl1a', type=int, metavar='N',
+                        help='build only stress64 release SSE4.2 (NEON on Mac), replay the full WIN1 OR case N times on local HEAD and exit')
     parser.add_argument('--resume-cycle', action='store_true', help=argparse.SUPPRESS)
     flags = {
         'pedantic': 'run expanded release perf and stress coverage, skipping debug execution; incompatible with --fast',
@@ -389,6 +391,12 @@ def arguments():
         parser.error('--read-mmap requires Unix')
     if args.fast and args.pedantic:
         parser.error('--fast and --pedantic are mutually exclusive')
+    if args.repeat_bvl1a is not None:
+        if not 1 <= args.repeat_bvl1a <= 0xffffffff:
+            parser.error('--repeat-bvl1a requires a positive 32-bit count')
+        if (args.fast or args.pedantic or args.avx512 or args.restart_on_update or
+                'stress64' in args.suppress or args.sound_demo or args.sound_preview):
+            parser.error('--repeat-bvl1a requires standalone normal stress64 execution')
     args.full_sound_preview = args.sound_preview == 'all'
     if args.full_sound_preview:
         args.sound_demo = True
@@ -2786,6 +2794,50 @@ class Agent:
                 return 'updated'
         return True
 
+    def replay_bvl1a(self):
+        """Run one supervised local replay batch without changing normal cycle state."""
+        variant = 'stress64_release_neon' if self.arm else 'stress64_release_sse42'
+        if not self.supported(variant):
+            raise Failure('Unsupported replay variant: ' + variant)
+        self.commit = self.git('rev-parse', 'HEAD')
+        if self.args.check:
+            self.say('Replay prerequisites OK | ' + variant)
+            return 0
+
+        run = Path(tempfile.mkdtemp(prefix='bvl1a-' + self.commit[:12] + '-', dir=self.home))
+        self.active_run = run
+        self.journal = travel_journal.TravelJournal(run / 'travel-journal.txt', self.say)
+        self.journal.commit = self.commit
+        self.journal.publish(first=True)
+        binary = run / variant
+        flags = '-DBMNEONOPT' if self.arm else '-DBMSSE42OPT'
+        build = ['make', 'DEBUG=NO', 'BMOPTFLAGS=' + flags, 'BUILD_ROOT=' + str(run),
+                 'DESTINATION=' + str(binary), 'all']
+        argv = [str(binary), '--repeat-bvl1a', str(self.args.repeat_bvl1a), '-silent']
+        manifest = {'commit': self.commit, 'platform': platform.platform(), 'jemalloc': self.jemalloc,
+                    'variant': variant, 'build': build, 'command': argv}
+        (run / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        self.say('BUILD ' + variant + ' | ' + str(run))
+        self.memory_phase = 'build'
+        self.command(build, run / 'build-stress64.log', self.repo / 'tests' / 'stress64')
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise Failure('Missing replay executable: ' + str(binary))
+        self.memory_phase = 'stress64'
+        log = run / 'bvl1a.log'
+        entry = self.journal.start('WIN1 -bvl1a replay', log=log)
+        self.say('REPLAY ' + shlex.join(argv) + ' | ' + str(log))
+        try:
+            self.command(argv, log, run, test_allocator=True, temp_dir=run)
+        except CommandFailure:
+            if self.memory_monitor:
+                self.memory_monitor.snapshot('test-failure')
+            self.say('REPLAY FAILURE | evidence ' + str(run))
+            raise
+        self.journal.finish(entry)
+        self.journal.publish(force=True)
+        self.say('REPLAY PASS | {} iterations | {}'.format(self.args.repeat_bvl1a, log))
+        return 0
+
     def test_stress64_stage(self, run, manifest):
         """Run 64-bit stress with the common stress supervision and reporting."""
         try:
@@ -3309,6 +3361,8 @@ class Agent:
         if marker.exists():
             self.say('Previous cycle did not complete successfully | evidence ' + str(marker) + ' | ' + marker.read_text())
         self.validate()
+        if self.args.repeat_bvl1a is not None:
+            return self.replay_bvl1a()
         if self.args.check:
             self.discover_inv_reference()
             return 0
