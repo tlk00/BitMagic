@@ -206,6 +206,7 @@ bool is_fast = false;
 #include "../common/sparse_serial_chunk_tests.h"
 #include "../common/sorted_scanner_tests.h"
 #include "../common/serialization_allocator_tests.h"
+#include "../common/serialization_assignment_diagnostics.h"
 #include "../common/selective_sblock_tests.h"
 #include "../common/serialization_chunk_tests.h"
 #include "../common/gap_arithmetic_selection_tests.h"
@@ -10037,9 +10038,12 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
 
    bm::serializer<bvect64> bv_ser;
 
-    if (rand() & 1) // setup random bookmark set
+    const bool bookmarks = (rand() & 1) != 0;
+    unsigned bm_range = 0;
+    unsigned range_divisor = 0;
+    if (bookmarks)
     {
-        unsigned bm_range = (unsigned)rand()%256;
+        bm_range = unsigned(rand()) % 256;
         bv_ser.set_bookmarks(true, bm_range);
         if (!is_silent)
             cout << "Bookmark ON at every:" << bm_range << endl;
@@ -10070,10 +10074,12 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
         bool found = bv1.find_range(first, last);
         if (found)
         {
-            unsigned frac = (unsigned)rand() %4;
-            if (!frac)
-                frac = 4;
-            auto r_part = (last - first) / frac;
+            range_divisor = unsigned(rand()) % 4;
+            if (!range_divisor)
+            {
+                range_divisor = 4;
+            }
+            auto r_part = (last - first) / range_divisor;
             bvect::size_type start, end;
             if (r_part > last)
                 start = r_part;
@@ -10101,6 +10107,9 @@ bvect::size_type SerializationOperation(bvect*     bv_target,
    int res = bv1.compare(*bv_target);
    if (res != 0)
    {
+       assignment_diagnostics::report(bv1, *bv_target, smem1, slen1,
+                                      bv_ser, op, check_reverse, level1, level2,
+                                      bookmarks, bm_range, range_divisor);
        cout << "---------------------------------- " << endl;
        cout << "bv1.count()=" << bv1.count() << endl;
        print_stat(cout,bv1);
