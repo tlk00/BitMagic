@@ -79,7 +79,7 @@ Follow `bvl1a.log` there for progress. Keep the log, manifest and any
   share learned heavy-first timings across cycles in `TAgent-logs/stress-order.tsv`
   (or `stress-order.tsv` under a custom state directory); individual test logs
   remain in their cycle directories.
-- Default workers: max(1, available logical CPUs minus two). CPU availability
+- Default workers: max(1, available logical CPUs minus six). CPU availability
   respects affinity and Linux cgroup quotas where detectable. Allow an explicit
   worker override. This limits processes, rather than pinning/reserving cores.
 - Run binaries only when supported by the host CPU/OS. Log skipped instruction

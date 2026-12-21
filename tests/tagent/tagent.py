@@ -288,7 +288,7 @@ def arguments():
     numeric_options = [
         ('poll-minutes', 5, 'minutes between remote checks'),
         ('retry-minutes', 60, 'maximum minutes to wait for a fix to a known failed commit'),
-        ('reserve-cpus', 2, 'CPUs reserved when calculating the automatic worker budget'),
+        ('reserve-cpus', 6, 'CPUs reserved when calculating the automatic worker budget'),
         ('jobs', 0, 'maximum parallel workers; 0 chooses available CPUs minus reserved CPUs'),
         ('perf-jobs', 0, 'maximum parallel groups for one perf variant; 0 uses the --jobs CPU budget'),
         ('min-free-gb', 5, 'minimum free GiB required on both repository and log filesystems'),

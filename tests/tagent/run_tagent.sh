@@ -6,7 +6,7 @@ RETRY_MINUTES=${RETRY_MINUTES:-60} # time limit for waiting for a fix to a known
 LOG_DIR=${LOG_DIR:-}            # empty = repo/TAgent-logs; WSL D: /mnt/d/TAgent-logs
 LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-7}
 BUILD_REPORT_SECONDS=${BUILD_REPORT_SECONDS:-60}
-RESERVE_CPUS=${RESERVE_CPUS:-2}
+RESERVE_CPUS=${RESERVE_CPUS:-6}
 JOBS=${JOBS:-0}                  # 0 = automatic
 PERF_JOBS=${PERF_JOBS:-0}        # 0 = use all workers from JOBS
 MIN_FREE_GB=${MIN_FREE_GB:-5}
