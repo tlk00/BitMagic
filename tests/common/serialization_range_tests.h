@@ -2,12 +2,14 @@
 #define BM_SERIALIZATION_RANGE_TESTS_H__
 
 /** @file serialization_range_tests.h
-    @brief Stress checks for block allocation during approximate range reads.
+    @brief Stress checks for block allocation and stream seeks during range reads.
     Both address widths use the low-level readers so no wrapper can trim
     the destination before the test examines its allocated blocks.
 */
 #include <cassert>
+#include <cstddef>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -18,6 +20,25 @@
 namespace serialization_range_test
 {
 
+/** @internal Count logical seeks, including jumps within the channel buffer.
+    @ingroup bvserial
+*/
+struct RangeChannel : bm::streams_decoder
+{
+    using bm::streams_decoder::streams_decoder;
+    unsigned seeks = 0; ///< Number of seek requests during this decode.
+
+    /// Count a request for BLOB-relative offset pos and return its success.
+    bool seek(std::size_t pos);
+};
+
+inline
+bool RangeChannel::seek(std::size_t pos)
+{
+    ++seeks;
+    return bm::streams_decoder::seek(pos);
+}
+
 /** Read a range with partial endpoints into empty and prepopulated OR targets.
     @param source Original vector used as an independent range oracle.
     @param bytes Serialized source, borrowed for both reads.
@@ -26,12 +47,14 @@ namespace serialization_range_test
     @param blocks Expected allocated data blocks in a fresh target. FULL
         pointers and zero blocks do not contribute to this count.
     @param span Number of consecutive blocks touched by the requested range.
+    @param expected_seeks Optional number of bookmark seeks per stream read.
 */
 template<class BVect>
 void CheckRange(const BVect& source,
                 const typename bm::serializer<BVect>::buffer& bytes,
                 const bm::bv_ref_vector<BVect>* refs,
-                typename BVect::size_type base, unsigned blocks, unsigned span = 1)
+                typename BVect::size_type base, unsigned blocks, unsigned span = 1,
+                std::optional<unsigned> expected_seeks = {})
 {
     const auto from = base + 7;
     const auto to = base + span * bm::gap_max_bits - 14;
@@ -65,8 +88,9 @@ void CheckRange(const BVect& source,
         const auto consumed = ram.deserialize(memory, bytes.data());
         assert(consumed && consumed <= bytes.size());
         std::istringstream input(blob + "!");
-        bm::streams_decoder channel(input);
+        RangeChannel channel(input);
         assert(stream.deserialize(streamed, channel));
+        assert(!expected_seeks || channel.seeks == *expected_seeks);
         assert(input.get() == '!');
         for (auto* result : {&memory, &streamed})
         {
@@ -266,12 +290,16 @@ void Run()
             assert(report.opcode[bm::set_nb_sync_mark8].count == (bookmarks ? 4u : 0u));
             assert(report.opcode[bm::set_block_8one].count == 1);
             const auto* planes = use_xor ? &refs : nullptr;
+            // Starting in block zero needs no probes. Reaching block eight
+            // takes two forward jumps, then all bookmarks are in the range.
+            CheckRange(source, bytes, planes, 0, 16, 16, 0);
+            CheckRange(source, bytes, planes, 8 * width, 8, 8, bookmarks ? 2u : 0u);
             for (unsigned nb : {11u, 9u, 10u, 8u, 5u, 13u})
             {
                 CheckRange(source, bytes, planes, nb * width, 1);
             } // for nb
-            // Resume inside a bookmark interval and decode through the next.
-            CheckRange(source, bytes, planes, 9 * width, 6, 6);
+            // For block nine the third jump overshoots and must seek back.
+            CheckRange(source, bytes, planes, 9 * width, 6, 6, bookmarks ? 4u : 0u);
             // A FULL run crosses the lower bound. Its tails are permissible.
             CheckRange(source, bytes, planes, 17 * width, 0);
         } // for bookmarks

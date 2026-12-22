@@ -13068,7 +13068,9 @@ dec_last_size = dec_size;
                     nb_i = next;
                 }
             }
-            if (IN::streaming && is_range_set_ && !scan_tail && this->skip_offset_)
+            // A forward jump can only help before the first requested block.
+            // Probing a later sync marker can discard the stream buffer twice.
+            if (IN::streaming && scan_prefix && !scan_tail && this->skip_offset_)
             {
                 const size_t save_pos = in.tell();
                 if (!in.seek(skip_position) || !in.prepare(9)) return size_t(-1);
@@ -13085,7 +13087,7 @@ dec_last_size = dec_size;
 #endif
                 default: break;
                 }
-                if (delta && delta <= first_block && nb_i <= first_block - delta)
+                if (delta && delta <= first_block - nb_i)
                 {
                     if (x_ref_d64_) xor_decode(bman);
                     nb_i += delta;
