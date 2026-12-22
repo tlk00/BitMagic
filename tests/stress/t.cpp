@@ -221,6 +221,7 @@ bool is_fast = false;
 #include "../common/serialization_assignment_diagnostics.h"
 #include "../common/selective_sblock_tests.h"
 #include "../common/serialization_chunk_tests.h"
+#include "../common/serialization_range_tests.h"
 #include "../common/gap_arithmetic_selection_tests.h"
 #include "../common/file_readback.h"
 
@@ -58746,6 +58747,8 @@ return 0;
     }
     if (is_file_ser || is_ser || is_all || is_bvser)
     {
+        serialization_range_test::Run<bvect>();
+        CheckAllocLeaks(false);
         BVectorStreamSerializationTest();
         CheckAllocLeaks(false);
         ReportTestBlockDone("-fileser");

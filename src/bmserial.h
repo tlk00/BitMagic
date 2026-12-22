@@ -2278,6 +2278,12 @@ protected:
    static bool is_bookmark_marker(unsigned char btype) BMNOEXCEPT;
    static bool is_single_block_payload_marker(unsigned char btype) BMNOEXCEPT;
 
+   /** @internal Check whether a marker describes a reference for this block.
+       @param btype Opcode already read from the stream.
+       @return True for a reference copy or an XOR modifier preceding a residual.
+   */
+   static bool is_reference_marker(unsigned char btype) BMNOEXCEPT;
+
    bool is_block_requested(block_idx_type nb) const;
    bool has_requested_blocks(block_idx_type nb_from, block_idx_type nb_to) const;
 
@@ -12073,6 +12079,8 @@ size_t deserializer<BV, DEC>::deserialize_from(bvector_type& bv, IN& in,
 {
     const deserialization_index_type* dindex_in = deserialization_index_in_;
     const bool digest_skip = dindex_in && block_digest_in_;
+    const block_idx_type first_block =
+        is_range_set_ ? idx_from_ >> bm::set_block_shift : 0;
     if (digest_skip && bv.is_ro())
         bv.clear(true);
 
@@ -12140,8 +12148,11 @@ size_t deserializer<BV, DEC>::deserialize_from(bvector_type& bv, IN& in,
         {
             if (!in.prepare(4)) return size_t(-1);
             bm::id_t idx = dec.get_32();
-            if (!deserialization_index_out_)
+            if (!deserialization_index_out_ &&
+                (idx >> bm::set_block_shift) >= first_block)
+            {
                 bv.set(idx);
+            }
         } // for
         if (normalize_gap_ && !deserialization_index_out_)
             bv.optimize(temp_block_, bvector_type::opt_compress);
@@ -12218,7 +12229,7 @@ std::cout << "size=" << dec_last_size;
         bool have_target = false;
         if (is_range_set_)
         {
-            target_nb = (idx_from_ >> bm::set_block_shift);
+            target_nb = first_block;
             have_target = true;
         }
         else
@@ -12338,6 +12349,11 @@ std::cout << "size=" << dec_last_size;
                 deserialization_index_out_->add_bookmark(nb_i, marker_pos);
         }
         
+        // XOR dependencies stay at the same block coordinate across planes.
+        // Consume the entire prefix record without setting up delayed XOR or
+        // borrowing an existing OR target. Keep the first partial block intact.
+        const bool scan_prefix = nb_i < first_block;
+        BM_ASSERT(!scan_prefix || !x_ref_d64_);
         if (btype == bm::set_block_xor_parallel_gather || btype == bm::set_block_xor_ref_shared)
         {
             // Shared layouts put the residual before gamma-coded reference
@@ -12352,7 +12368,8 @@ std::cout << "size=" << dec_last_size;
             bm::serialization_require(flags <= 3 && mask);
             const unsigned residual_op = dec.get_8();
             bm::bit_in<decoder_type> bits(dec);
-            const bool restore = !deserialization_index_out_ && !scan_tail && is_block_requested(nb_i);
+            const bool restore = !deserialization_index_out_ && !scan_tail &&
+                                 !scan_prefix && is_block_requested(nb_i);
             joint_residual(residual_op, dec, bits, restore ? temp_block_ : nullptr);
             auto base = gather_target_id_;
             if (restore && (flags & 2) && base == bv_ref_vector_type::not_found())
@@ -12482,7 +12499,11 @@ std::cout << "_sz=" << (dec_size - dec_last_size);
 std::cout << "  [" << unsigned(btype) << ", " << nb_i << "]" << std::flush;
 dec_last_size = dec_size;
 #endif
-        if (deserialization_index_out_ || scan_tail)
+        // FULL runs and superblocks can straddle the lower bound. Leave them
+        // and bookmark jumps on the normal range path during a prefix scan.
+        if (deserialization_index_out_ || scan_tail ||
+            (scan_prefix && (is_single_block_payload_marker(btype) ||
+                             is_reference_marker(btype))))
         {
             switch (btype)
             {
@@ -13041,9 +13062,11 @@ dec_last_size = dec_size;
             {
                 // Retain the historical RAM skip behavior and exception contract.
                 this->skip_pos_ = dec.get_pos() + this->skip_offset_;
-                block_idx_type nb_from = idx_from_ >> bm::set_block_shift;
-                nb_from = this->try_skip(dec, nb_i, nb_from);
-                if (nb_from) nb_i = nb_from;
+                const block_idx_type next = this->try_skip(dec, nb_i, first_block);
+                if (next)
+                {
+                    nb_i = next;
+                }
             }
             if (IN::streaming && is_range_set_ && !scan_tail && this->skip_offset_)
             {
@@ -13062,8 +13085,7 @@ dec_last_size = dec_size;
 #endif
                 default: break;
                 }
-                const block_idx_type nb_from = idx_from_ >> bm::set_block_shift;
-                if (delta && delta <= nb_from && nb_i <= nb_from - delta)
+                if (delta && delta <= first_block && nb_i <= first_block - delta)
                 {
                     if (x_ref_d64_) xor_decode(bman);
                     nb_i += delta;
@@ -13418,6 +13440,33 @@ bool deserializer<BV, DEC>::is_bookmark_marker(unsigned char btype) BMNOEXCEPT
 }
 
 // ---------------------------------------------------------------------------
+
+template<class BV, class DEC>
+bool deserializer<BV, DEC>::is_reference_marker(unsigned char btype) BMNOEXCEPT
+{
+    switch (btype)
+    {
+    case bm::set_block_ref_eq:
+    case bm::set_block_xor_ref8:
+    case bm::set_block_xor_ref16:
+    case bm::set_block_xor_ref32:
+    case bm::set_block_xor_gap_ref8:
+    case bm::set_block_xor_gap_ref16:
+    case bm::set_block_xor_gap_ref32:
+    case bm::set_block_xor_chain:
+    case bm::set_block_xor_ref8_um:
+    case bm::set_block_xor_ref16_um:
+    case bm::set_block_xor_ref32_um:
+    case bm::set_block_xor_ref8_h64:
+    case bm::set_block_xor_gather:
+    case bm::set_block_xor_ref_delta:
+        return true;
+    default:
+        return false;
+    } // switch btype
+}
+
+// -----------------------------------------------------------------------------
 
 template<class BV, class DEC>
 bool deserializer<BV, DEC>::is_single_block_payload_marker(
